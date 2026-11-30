@@ -2,13 +2,13 @@
 [일정 관리 비즈니스 서비스 (domain/v1/schedule/schedule_service.py)]
 
 💡 역할:
-- 일정 생성/수정/삭제 권한 검증 (개인: Rank 0+, 공휴일·사무실·전사 일정: Tier 2 / Rank 2+)
-- 반복 일정(DAILY/WEEKLY/MONTHLY/YEARLY) 기간 내 인스턴스 전개
-- 본인 결근계(DayOff) + Tier 2(Rank 2+) 전용 사무실 직원 전체 결근계 병합 조회
+- 날짜 조회 윈도우 산출(resolve_date_window) 및 반복 일정(DAILY/WEEKLY/MONTHLY/YEARLY) 전개
+- schedule_policy(SSOT) 기반 카테고리별 조회·등록·수정·삭제 권한 검증
+- 본인 결근계(Lv.1+) 및 사무실 직원 전체 결근계(Lv.3+) 병합 조회
 """
 
 import calendar
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, timedelta
 from typing import Any, Dict, List, Optional
 from fastapi import HTTPException
 from sqlalchemy import and_, or_
@@ -21,6 +21,14 @@ from domain.dayoff.dayoff_policy_service import (
     is_fcfs_user,
 )
 from domain.dayoff.dayoff_schema import DayOffStatus
+from .schedule_policy import (
+    assert_can_create_category,
+    assert_can_modify_schedule,
+    build_schedule_permissions,
+    derive_scope,
+    get_readable_personal_categories,
+    get_readable_shared_categories,
+)
 
 DAY_CODE_TO_WEEKDAY = {
     "MO": 0,
@@ -40,13 +48,28 @@ DAYOFF_TYPE_LABELS = {
 }
 
 
-def derive_scope(category: str) -> str:
-    cat = (category or "PERSONAL").upper()
-    if cat in ("GLOBAL", "HOLIDAY"):
-        return "GLOBAL"
-    if cat == "OFFICE":
-        return "OFFICE"
-    return "PERSONAL"
+def resolve_date_window(
+    year: Optional[int],
+    month: Optional[int],
+    start_date: Optional[str],
+    end_date: Optional[str],
+) -> tuple[date, date]:
+    """요청 파라미터(년/월 또는 시작~종료일)로부터 캘린더 조회 구간을 계산합니다."""
+    if start_date and end_date:
+        try:
+            s_d = date.fromisoformat(start_date[:10])
+            e_d = date.fromisoformat(end_date[:10])
+            return (s_d, e_d if e_d >= s_d else s_d)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="유효하지 않은 날짜 형식입니다.")
+
+    today = date.today()
+    y = year if year and 1970 <= year <= 2100 else today.year
+    m = month if month and 1 <= month <= 12 else today.month
+    first_day = date(y, m, 1)
+    last_day = date(y, m, calendar.monthrange(y, m)[1])
+    # 6주 달력 앞뒤 인접 주(최대 7일) 포함 조회
+    return (first_day - timedelta(days=7), last_day + timedelta(days=7))
 
 
 def _add_months(dt: datetime, months: int, target_day: Optional[int] = None) -> datetime:
@@ -177,12 +200,17 @@ def _collect_dayoff_events(
     current_user: User,
     win_start: date,
     win_end: date,
+    include_mine: bool,
     include_all_office: bool,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    - 내 결근계(개인 스케줄) 조회
-    - Tier 2(rank >= 2)인 경우 사무실 직원 전체 결근계 조회 (fcfs 운전직 제외)
+    결근계(DayOff) 오버레이 이벤트 수집:
+    - include_mine (Lv.1+): 본인 결근계 조회
+    - include_all_office (Lv.3+): 사무실 직원 전체 결근계 조회 (선착순 운전직 제외)
     """
+    if not include_mine and not include_all_office:
+        return [], [], []
+
     policy = get_dayoff_policy(db)
     q = (
         db.query(DayOff)
@@ -208,7 +236,7 @@ def _collect_dayoff_events(
     for r in rows:
         is_mine = r.user_id == current_user.id
         is_office_staff = bool(r.user and not is_fcfs_user(r.user, policy))
-        if not is_mine and not (include_all_office and is_office_staff):
+        if not ((include_mine and is_mine) or (include_all_office and is_office_staff)):
             continue
         key = f"{r.user_id}|{r.group_id or f's-{r.id}'}|{r.type}|{r.status}"
         buckets.setdefault(key, []).append(r)
@@ -269,7 +297,7 @@ def _collect_dayoff_events(
                 "is_holiday": False,
             }
             calendar_items.append(item_dict)
-            if is_mine:
+            if include_mine and is_mine:
                 my_dayoffs.append(item_dict)
             if include_all_office and is_office_staff:
                 office_dayoffs.append(item_dict)
@@ -283,39 +311,54 @@ def get_schedules_for_user(
     start_date: date,
     end_date: date,
 ) -> Dict[str, Any]:
+    """
+    사용자 랭크 정책(schedule_policy)에 따라 허용된 카테고리만 DB에서 조회하고,
+    반복 일정 전개 및 결근계 오버레이를 병합해 반환합니다.
+    """
     rank = get_user_rank_val(current_user)
-    is_tier2 = rank >= 2
+    permissions = build_schedule_permissions(rank)
+    readable_shared = get_readable_shared_categories(rank)
+    readable_personal = get_readable_personal_categories(rank)
 
-    # 1. Schedule 테이블 조회: 본인 개인일정 + 전사/공휴일(GLOBAL) + 사무실 일정(OFFICE)은 모든 사원에게 공개
-    allowed_scopes = ["GLOBAL", "OFFICE"]
-
-    q = (
-        db.query(Schedule)
-        .options(joinedload(Schedule.user))
-        .filter(
+    # 1. Schedule 테이블 조회: 정책(schedule_policy)에 허용된 카테고리만 정확히 필터링
+    visibility_clauses = []
+    if readable_shared:
+        visibility_clauses.append(Schedule.category.in_(readable_shared))
+    if readable_personal:
+        visibility_clauses.append(
             and_(
-                Schedule.is_deleted == False,
-                or_(
-                    Schedule.user_id == current_user.id,
-                    Schedule.scope.in_(allowed_scopes),
-                ),
+                Schedule.user_id == current_user.id,
+                Schedule.category.in_(readable_personal),
             )
         )
-        .order_by(Schedule.start_at.asc(), Schedule.id.asc())
-    )
-    rows = q.all()
+
+    rows: List[Schedule] = []
+    if visibility_clauses:
+        rows = (
+            db.query(Schedule)
+            .options(joinedload(Schedule.user))
+            .filter(
+                and_(
+                    Schedule.is_deleted == False,
+                    or_(*visibility_clauses),
+                )
+            )
+            .order_by(Schedule.start_at.asc(), Schedule.id.asc())
+            .all()
+        )
 
     schedule_events: List[Dict[str, Any]] = []
     for row in rows:
         schedule_events.extend(_expand_schedule_occurrences(row, start_date, end_date))
 
-    # 2. 결근계(DayOff) 오버레이: 본인 결근계 + Tier 2는 사무실 직원 전체 결근계
+    # 2. 결근계(DayOff) 오버레이: 본인 결근계(Lv.1+) + 사무실 직원 전체 결근계(Lv.3+)
     dayoff_events, my_dayoffs, office_dayoffs = _collect_dayoff_events(
         db=db,
         current_user=current_user,
         win_start=start_date,
         win_end=end_date,
-        include_all_office=is_tier2,
+        include_mine=permissions["can_view_my_dayoffs"],
+        include_all_office=permissions["can_view_office_dayoffs"],
     )
 
     all_events = sorted(
@@ -329,21 +372,19 @@ def get_schedules_for_user(
         "my_dayoffs": my_dayoffs,
         "office_dayoffs": office_dayoffs,
         "user_rank": rank,
-        "is_tier2": is_tier2,
-        "can_manage_office": is_tier2,
+        "permissions": permissions,
+        "can_manage_office": permissions["can_manage_office"],
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
     }
 
 
 def create_schedule(db: Session, current_user: User, payload: Any) -> Schedule:
+    """일정 생성: schedule_policy 기반으로 카테고리 작성 권한을 검증한 뒤 저장합니다."""
     rank = get_user_rank_val(current_user)
+    permissions = build_schedule_permissions(rank)
     cat = payload.category
-    if cat in {"HOLIDAY", "OFFICE", "GLOBAL"} and rank < 2:
-        raise HTTPException(
-            status_code=403,
-            detail="공휴일·사무실·전사 일정 등록은 Tier 2(Rank 2 이상) 권한이 필요합니다.",
-        )
+    assert_can_create_category(rank, cat)
 
     end_at = payload.end_at if (payload.end_at and payload.end_at >= payload.start_at) else payload.start_at
     rule_dict = payload.recurrence.model_dump() if payload.recurrence else {
@@ -365,7 +406,7 @@ def create_schedule(db: Session, current_user: User, payload: Any) -> Schedule:
         start_at=payload.start_at,
         end_at=end_at,
         is_all_day=True if cat == "HOLIDAY" else payload.is_all_day,
-        display_mode=payload.display_mode if rank >= 2 else "bar",
+        display_mode=payload.display_mode if permissions["can_use_background_mode"] else "bar",
         importance=payload.importance,
         is_dday=payload.is_dday,
         recurrence_rule=rule_dict,
@@ -377,20 +418,22 @@ def create_schedule(db: Session, current_user: User, payload: Any) -> Schedule:
 
 
 def update_schedule(db: Session, current_user: User, schedule_id: int, payload: Any) -> Schedule:
+    """일정 수정: 기존 일정의 수정 권한과 변경 대상 카테고리의 작성 권한을 모두 검증합니다."""
     obj = db.query(Schedule).filter(Schedule.id == schedule_id, Schedule.is_deleted == False).first()
     if not obj:
         raise HTTPException(status_code=404, detail="일정을 찾을 수 없습니다.")
 
     rank = get_user_rank_val(current_user)
-    if obj.user_id != current_user.id:
-        if not (rank >= 2 and obj.scope in {"OFFICE", "GLOBAL"}):
-            raise HTTPException(status_code=403, detail="해당 일정을 수정할 권한이 없습니다.")
+    permissions = build_schedule_permissions(rank)
+    assert_can_modify_schedule(rank, current_user.id, obj)
 
     data = payload.model_dump(exclude_unset=True)
     if "category" in data and data["category"]:
-        if data["category"] in {"HOLIDAY", "OFFICE", "GLOBAL"} and rank < 2:
-            raise HTTPException(status_code=403, detail="공휴일·사무실·전사 일정 변경은 Tier 2 이상만 가능합니다.")
+        assert_can_create_category(rank, data["category"])
         obj.scope = derive_scope(data["category"])
+
+    if "display_mode" in data and not permissions["can_use_background_mode"]:
+        data["display_mode"] = "bar"
 
     if "recurrence" in data:
         rec = data.pop("recurrence")
@@ -408,14 +451,13 @@ def update_schedule(db: Session, current_user: User, schedule_id: int, payload: 
 
 
 def delete_schedule(db: Session, current_user: User, schedule_id: int) -> None:
+    """일정 소프트 삭제: schedule_policy 기반으로 삭제 권한을 검증합니다."""
     obj = db.query(Schedule).filter(Schedule.id == schedule_id, Schedule.is_deleted == False).first()
     if not obj:
         raise HTTPException(status_code=404, detail="일정을 찾을 수 없습니다.")
 
     rank = get_user_rank_val(current_user)
-    if obj.user_id != current_user.id:
-        if not (rank >= 2 and obj.scope in {"OFFICE", "GLOBAL"}):
-            raise HTTPException(status_code=403, detail="해당 일정을 삭제할 권한이 없습니다.")
+    assert_can_modify_schedule(rank, current_user.id, obj)
 
     obj.is_deleted = True
     obj.updated_at = datetime.now()

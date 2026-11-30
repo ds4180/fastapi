@@ -4,10 +4,8 @@
 ============================================================================
 """
 
-import calendar
-from datetime import date, timedelta
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from database import get_db
@@ -21,29 +19,6 @@ from . import schedule_service as service
 router = APIRouter(prefix="/v1/schedule", tags=["Schedule"])
 
 
-def _resolve_date_window(
-    year: Optional[int],
-    month: Optional[int],
-    start_date: Optional[str],
-    end_date: Optional[str],
-) -> tuple[date, date]:
-    if start_date and end_date:
-        try:
-            s_d = date.fromisoformat(start_date[:10])
-            e_d = date.fromisoformat(end_date[:10])
-            return (s_d, e_d if e_d >= s_d else s_d)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="유효하지 않은 날짜 형식입니다.")
-
-    today = date.today()
-    y = year if year and 1970 <= year <= 2100 else today.year
-    m = month if month and 1 <= month <= 12 else today.month
-    first_day = date(y, m, 1)
-    last_day = date(y, m, calendar.monthrange(y, m)[1])
-    # 6주 달력 앞뒤 인접 주(최대 7일) 포함 조회
-    return (first_day - timedelta(days=7), last_day + timedelta(days=7))
-
-
 @router.get("")
 def list_schedules(
     year: Optional[int] = Query(None),
@@ -54,12 +29,12 @@ def list_schedules(
     current_user: User = Depends(get_current_user),
 ):
     """
-    월간/기간별 통합 일정 조회:
-    - 개인 일정 + 전사 공지/공휴일
-    - 본인 결근계(개인 스케줄 포함)
-    - Tier 2(Rank 2+): 사무실 일정 및 사무실 직원 전체 결근계 포함
+    월간/기간별 통합 일정 조회 (등급별 정책은 schedule_policy SSOT 준수):
+    - Lv.0  : 공휴일(HOLIDAY)
+    - Lv.1+ : 개인 일정(PERSONAL), 근태 기록(ATTENDANCE), 전사 공지(GLOBAL), 본인 결근계
+    - Lv.3+ : 사무실 일정(OFFICE), 사무실 직원 전체 결근계
     """
-    s_d, e_d = _resolve_date_window(year, month, start_date, end_date)
+    s_d, e_d = service.resolve_date_window(year, month, start_date, end_date)
     return service.get_schedules_for_user(db, current_user, s_d, e_d)
 
 
