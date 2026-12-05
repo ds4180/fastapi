@@ -39,6 +39,7 @@ SUPPORTED_ENGINES = {
     "chart",
     "pdf-embed",
     "video-embed",
+    "html-embed",
     "html-template",
 }
 
@@ -434,6 +435,22 @@ DEFAULT_WIDGET_POLICIES: List[Dict[str, Any]] = [
         "default_props": {"subtitle": "동영상"},
         "html_template": "",
         "sample_html": '<div data-video-embed="/api/media/serve/1" data-title="현장영상.mp4"></div>',
+    },
+    {
+        "widget_id": "html-embed",
+        "engine_id": "html-embed",
+        "is_builtin": True,
+        "label": "HTML 문서 카드",
+        "category": "media",
+        "icon": "ph:file-html-bold",
+        "selector": "[data-html-embed]",
+        "description": "업로드된 .html/.htm 첨부 문서를 Gmail 스타일 카드 + PWA 안전 샌드박스 모달로 표시합니다.",
+        "is_active": True,
+        "min_read_rank": 0,
+        "show_in_editor": False,
+        "default_props": {"subtitle": "HTML 문서"},
+        "html_template": "",
+        "sample_html": '<div data-html-embed="/api/media/serve/1" data-title="샘플안내문.html"></div>',
     },
 ]
 
