@@ -357,13 +357,14 @@ def upsert_service_entry(
     db.commit()
 
     # 중요 업무·보안 이벤트는 감사로그 연동
+    post_title = getattr(post, "title", None) or f"게시글 #{post_id}"
     if sid == "signature":
         safe_log_audit(
             db=db,
             app_id="board",
             log_type="CHANGE",
             action="POST_SIGNATURE",
-            title=f"게시글 전자서명 ({clean_payload.get('method', 'button')}): {post.subject}",
+            title=f"게시글 전자서명 ({clean_payload.get('method', 'button')}): {post_title}",
             user=current_user,
             resource_type="post",
             resource_id=str(post_id),
@@ -375,7 +376,7 @@ def upsert_service_entry(
             app_id="board",
             log_type="CHANGE",
             action="POST_APPROVAL",
-            title=f"게시글 결재 ({value_str}): {post.subject}",
+            title=f"게시글 결재 ({value_str}): {post_title}",
             user=current_user,
             resource_type="post",
             resource_id=str(post_id),
@@ -388,7 +389,7 @@ def upsert_service_entry(
             log_type="SECURITY",
             severity="WARN",
             action="POST_REPORT",
-            title=f"게시글 신고 접수: {post.subject}",
+            title=f"게시글 신고 접수: {post_title}",
             user=current_user,
             resource_type="post",
             resource_id=str(post_id),
