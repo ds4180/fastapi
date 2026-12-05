@@ -170,6 +170,7 @@ def get_page_detail(
             metadata={
                 "page_id": db_page.id,
                 "slug": db_page.slug,
+                "username": getattr(current_user, "username", None) if current_user else None,
                 "real_name": getattr(current_user, "real_name", None) if current_user else None,
             },
         )
@@ -199,13 +200,15 @@ def get_page_viewers(
     )
     items = []
     for row in logs:
-        meta = row.metadata_json if isinstance(row.metadata_json, dict) else {}
+        meta = row.metadata_payload if isinstance(row.metadata_payload, dict) else {}
+        username = meta.get("username") or row.user_summary or "비로그인"
+        real_name = meta.get("real_name") or row.user_summary or username
         items.append(
             {
                 "id": row.id,
                 "user_id": row.user_id,
-                "username": row.username or "비로그인",
-                "real_name": meta.get("real_name") or row.username or "비로그인",
+                "username": username,
+                "real_name": real_name,
                 "ip_address": row.ip_address,
                 "viewed_at": row.created_at.isoformat() if row.created_at else None,
             }
@@ -236,7 +239,7 @@ def _build_confirm_status(db: Session, confirm_key: str, current_user: Optional[
         if row.user_id is not None:
             unique_users.add(row.user_id)
         if current_user and row.user_id == current_user.id and my_confirm is None:
-            meta = row.metadata_json if isinstance(row.metadata_json, dict) else {}
+            meta = row.metadata_payload if isinstance(row.metadata_payload, dict) else {}
             my_confirm = {
                 "method": meta.get("method", "button"),
                 "device_name": meta.get("device_name"),
