@@ -315,7 +315,7 @@ def submit_page_read_confirm(
     safe_log_audit(
         db=db,
         app_id="page",
-        log_type="ACTION",
+        log_type="CHANGE",
         action="PAGE_READ_CONFIRM",
         title=f"{method_label}: {label_title} ({safe_key})",
         user=current_user,
