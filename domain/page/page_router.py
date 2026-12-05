@@ -504,3 +504,266 @@ def submit_page_approval(
         },
     )
     return _build_page_approval_summary(db, safe_key, current_user)
+
+
+PAGE_WIDGET_SERVICES = {
+    "reaction",
+    "attendance",
+    "vote",
+    "rating",
+    "bookmark",
+    "subscribe",
+    "share",
+    "report",
+}
+
+
+class PageWidgetEntryPayload(BaseModel):
+    value_str: Optional[str] = None
+    value_num: Optional[int] = None
+    payload: Optional[dict] = None
+    title: Optional[str] = None
+
+
+def _build_page_widget_summary(
+    db: Session, service_id: str, entry_key: str, current_user: Optional[User]
+) -> dict:
+    action_name = f"PAGE_WIDGET_{service_id.upper()}"
+    logs = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.app_id == "page",
+            AuditLog.action == action_name,
+            AuditLog.resource_id == entry_key,
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(500)
+        .all()
+    )
+
+    seen_users = set()
+    entries = []
+    uid = current_user.id if current_user else None
+    my_entry = None
+
+    for row in logs:
+        if row.user_id is not None:
+            if row.user_id in seen_users:
+                continue
+            seen_users.add(row.user_id)
+        meta = row.metadata_payload if isinstance(row.metadata_payload, dict) else {}
+        if meta.get("cleared") is True:
+            continue
+        item = {
+            "id": row.id,
+            "user_id": row.user_id,
+            "display_name": row.user_summary or meta.get("real_name") or meta.get("username") or "회원",
+            "value_str": meta.get("value_str"),
+            "value_num": meta.get("value_num"),
+            "payload": meta.get("payload") if isinstance(meta.get("payload"), dict) else {},
+            "updated_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        entries.append(item)
+        if uid is not None and row.user_id == uid and my_entry is None:
+            my_entry = item
+
+    base = {
+        "service_id": service_id,
+        "entry_key": entry_key,
+        "total_count": len(entries),
+        "my_entry": my_entry,
+    }
+
+    if service_id == "reaction":
+        counts: dict = {}
+        for e in entries:
+            v = str(e.get("value_str") or "").strip().lower()
+            if v:
+                counts[v] = counts.get(v, 0) + 1
+        base.update({"counts": counts, "my_reaction": my_entry["value_str"] if my_entry else None})
+        return base
+
+    if service_id == "attendance":
+        counts = {"ATTEND": 0, "ABSENT": 0, "MAYBE": 0}
+        for e in entries:
+            st = str(e.get("value_str") or "ATTEND").upper()
+            if st in counts:
+                counts[st] += 1
+        base.update({"counts": counts, "entries": entries})
+        return base
+
+    if service_id == "vote":
+        counts = {}
+        for e in entries:
+            choices = (e.get("payload") or {}).get("choices")
+            if isinstance(choices, list) and choices:
+                for ch in choices:
+                    k = str(ch)
+                    counts[k] = counts.get(k, 0) + 1
+            elif e.get("value_str"):
+                k = str(e["value_str"])
+                counts[k] = counts.get(k, 0) + 1
+        base.update({"counts": counts, "entries": entries})
+        return base
+
+    if service_id == "rating":
+        scores = [int(e["value_num"]) for e in entries if isinstance(e.get("value_num"), int) and 1 <= e["value_num"] <= 5]
+        avg = round(sum(scores) / len(scores), 2) if scores else 0.0
+        base.update({"average": avg, "entries": entries})
+        return base
+
+    if service_id == "bookmark":
+        base.update({"bookmarked": my_entry is not None})
+        return base
+
+    if service_id == "subscribe":
+        base.update({"subscribed": my_entry is not None})
+        return base
+
+    if service_id == "share":
+        total_shares = sum(int(e.get("value_num") or 1) for e in entries)
+        base.update({"total_shares": total_shares})
+        return base
+
+    if service_id == "report":
+        base.update({"reported": my_entry is not None})
+        return base
+
+    return base
+
+
+@router.get("/widget-entry/{service_id}/{entry_key}")
+def get_page_widget_entry(
+    service_id: str,
+    entry_key: str,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    sid = (service_id or "").strip().lower()
+    if sid not in PAGE_WIDGET_SERVICES:
+        raise HTTPException(status_code=400, detail=f"지원하지 않는 위젯 서비스입니다: {sid}")
+    safe_key = entry_key.strip()[:120]
+    return _build_page_widget_summary(db, sid, safe_key, current_user)
+
+
+@router.post("/widget-entry/{service_id}/{entry_key}")
+def upsert_page_widget_entry(
+    service_id: str,
+    entry_key: str,
+    body: Optional[PageWidgetEntryPayload] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    sid = (service_id or "").strip().lower()
+    if sid not in PAGE_WIDGET_SERVICES:
+        raise HTTPException(status_code=400, detail=f"지원하지 않는 위젯 서비스입니다: {sid}")
+    safe_key = entry_key.strip()[:120]
+
+    val_str = body.value_str if body else None
+    val_num = body.value_num if body else None
+    extra_payload = dict(body.payload) if (body and isinstance(body.payload, dict)) else {}
+    label_title = (body.title if body and body.title else safe_key).strip()[:120]
+
+    current_summary = _build_page_widget_summary(db, sid, safe_key, current_user)
+    my_prev = current_summary.get("my_entry")
+    cleared = False
+
+    if sid == "reaction":
+        rtype = (val_str or "like").strip().lower()
+        if my_prev and my_prev.get("value_str") == rtype:
+            cleared = True
+        val_str = rtype
+    elif sid == "attendance":
+        st = (val_str or "ATTEND").strip().upper()
+        if st not in {"ATTEND", "ABSENT", "MAYBE"}:
+            raise HTTPException(status_code=400, detail="유효하지 않은 참석 상태입니다.")
+        max_cap = extra_payload.get("max_capacity")
+        if st == "ATTEND" and isinstance(max_cap, int) and max_cap > 0:
+            cur_attends = current_summary.get("counts", {}).get("ATTEND", 0)
+            already_attending = bool(my_prev and my_prev.get("value_str") == "ATTEND")
+            if not already_attending and cur_attends >= max_cap:
+                raise HTTPException(status_code=409, detail=f"참석 정원({max_cap}명)이 마감되었습니다.")
+        val_str = st
+    elif sid == "vote":
+        choices = extra_payload.get("choices")
+        if isinstance(choices, list) and choices:
+            cleaned = [str(c).strip() for c in choices if str(c).strip()]
+            if not cleaned:
+                raise HTTPException(status_code=400, detail="투표 항목을 선택해 주세요.")
+            extra_payload["choices"] = cleaned
+            val_str = cleaned[0][:120]
+        elif val_str and val_str.strip():
+            val_str = val_str.strip()[:120]
+            extra_payload["choices"] = [val_str]
+        else:
+            raise HTTPException(status_code=400, detail="투표 항목을 선택해 주세요.")
+    elif sid == "rating":
+        score = int(val_num or 0)
+        if score < 1 or score > 5:
+            raise HTTPException(status_code=400, detail="별점은 1~5점 사이여야 합니다.")
+        val_num = score
+        val_str = str(score)
+    elif sid in {"bookmark", "subscribe"}:
+        if my_prev is not None:
+            cleared = True
+        val_str = "BOOKMARKED" if sid == "bookmark" else "SUBSCRIBED"
+    elif sid == "share":
+        prev_cnt = int(my_prev.get("value_num") or 0) if my_prev else 0
+        val_num = prev_cnt + 1
+        val_str = (val_str or "LINK").strip().upper()[:40]
+    elif sid == "report":
+        val_str = (val_str or "부적절한 페이지").strip()[:120]
+
+    log_type = "SECURITY" if sid == "report" else "CHANGE"
+    severity = "WARN" if sid == "report" else "INFO"
+
+    safe_log_audit(
+        db=db,
+        app_id="page",
+        log_type=log_type,
+        severity=severity,
+        action=f"PAGE_WIDGET_{sid.upper()}",
+        title=f"페이지 위젯({sid}): {label_title}",
+        user=current_user,
+        resource_type="page_widget",
+        resource_id=safe_key,
+        message=str(extra_payload.get("detail") or "") or None,
+        metadata={
+            "value_str": val_str,
+            "value_num": val_num,
+            "payload": extra_payload,
+            "cleared": cleared,
+            "username": getattr(current_user, "username", None),
+            "real_name": getattr(current_user, "real_name", None),
+        },
+    )
+    return _build_page_widget_summary(db, sid, safe_key, current_user)
+
+
+@router.delete("/widget-entry/{service_id}/{entry_key}")
+def delete_page_widget_entry(
+    service_id: str,
+    entry_key: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    sid = (service_id or "").strip().lower()
+    if sid not in PAGE_WIDGET_SERVICES:
+        raise HTTPException(status_code=400, detail=f"지원하지 않는 위젯 서비스입니다: {sid}")
+    safe_key = entry_key.strip()[:120]
+    safe_log_audit(
+        db=db,
+        app_id="page",
+        log_type="CHANGE",
+        action=f"PAGE_WIDGET_{sid.upper()}",
+        title=f"페이지 위젯({sid}) 취소: {safe_key}",
+        user=current_user,
+        resource_type="page_widget",
+        resource_id=safe_key,
+        metadata={
+            "cleared": True,
+            "username": getattr(current_user, "username", None),
+            "real_name": getattr(current_user, "real_name", None),
+        },
+    )
+    return _build_page_widget_summary(db, sid, safe_key, current_user)
