@@ -9,7 +9,7 @@
 """
 
 from datetime import datetime
-from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Boolean, Table, UniqueConstraint
+from sqlalchemy import Column, Integer, String, Text, DateTime, ForeignKey, Boolean, Table, UniqueConstraint, Index
 from sqlalchemy.orm import relationship, backref
 from models.base import Base, JSONType
 
@@ -142,3 +142,28 @@ class PostRead(Base):
     post = relationship("Post", back_populates="read_histories")
 
     __table_args__ = (UniqueConstraint('user_id', 'post_id', name='uq_user_post_read'),)
+
+
+class PostServiceEntry(Base):
+    """게시글 연동 서비스 앱 공용 통합 원장 테이블
+    (reaction, read_receipt, signature, attendance, vote, approval, rating, checklist, bookmark, subscribe, share, report)
+    """
+    __tablename__ = "post_service_entry"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, ForeignKey("post.id", ondelete="CASCADE"), nullable=False, index=True)
+    service_id = Column(String(40), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    value_str = Column(String(120), nullable=True)
+    value_num = Column(Integer, nullable=True)
+    payload_json = Column(JSONType, nullable=True)
+    created_at = Column(DateTime, default=datetime.now, nullable=False)
+    updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, nullable=False)
+
+    post = relationship("Post", backref=backref("service_entries", cascade="all, delete-orphan"))
+    user = relationship("User", backref="post_service_entries")
+
+    __table_args__ = (
+        UniqueConstraint("post_id", "service_id", "user_id", name="uq_post_service_user"),
+        Index("ix_post_service_lookup", "post_id", "service_id"),
+    )

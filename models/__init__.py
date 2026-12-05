@@ -39,6 +39,7 @@ from models.board import (
     Tag,
     Comment,
     PostRead,
+    PostServiceEntry,
     post_tag,
 )
 
@@ -104,6 +105,7 @@ __all__ = [
     "Tag",
     "Comment",
     "PostRead",
+    "PostServiceEntry",
     "post_tag",
     # Dispatch
     "RouteMaster",
