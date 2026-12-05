@@ -325,7 +325,62 @@ def submit_page_read_confirm(
             "method": method,
             "device_name": verified_device,
             "title": label_title,
+            "username": getattr(current_user, "username", None),
             "real_name": getattr(current_user, "real_name", None),
         },
     )
     return _build_confirm_status(db, safe_key, current_user)
+
+
+@router.get("/admin/confirmers/{confirm_key}")
+def get_page_read_confirmers(
+    confirm_key: str,
+    limit: int = 200,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(check_page_admin),
+):
+    """[관리자용] 특정 필독 확인(confirm_key)에 서명/확인한 사용자 명단 조회"""
+    safe_key = confirm_key.strip()[:120]
+    if not safe_key:
+        raise HTTPException(status_code=400, detail="유효한 확인 키가 필요합니다.")
+    safe_limit = max(1, min(500, limit))
+    logs = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.app_id == "page",
+            AuditLog.action == "PAGE_READ_CONFIRM",
+            AuditLog.resource_id == safe_key,
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(safe_limit)
+        .all()
+    )
+    seen_users = set()
+    items = []
+    for row in logs:
+        # 동일 사용자가 일반 확인 후 지문 서명으로 업그레이드한 경우 최신 1건만 노출
+        if row.user_id is not None:
+            if row.user_id in seen_users:
+                continue
+            seen_users.add(row.user_id)
+        meta = row.metadata_payload if isinstance(row.metadata_payload, dict) else {}
+        username = meta.get("username") or ""
+        real_name = meta.get("real_name") or row.user_summary or username or "알 수 없음"
+        items.append(
+            {
+                "id": row.id,
+                "user_id": row.user_id,
+                "username": username,
+                "real_name": real_name,
+                "user_summary": row.user_summary or real_name,
+                "method": meta.get("method", "button"),
+                "device_name": meta.get("device_name") or None,
+                "ip_address": row.ip_address,
+                "confirmed_at": row.created_at.isoformat() if row.created_at else None,
+            }
+        )
+    return {
+        "confirm_key": safe_key,
+        "total_count": len(items),
+        "confirmers": items,
+    }
