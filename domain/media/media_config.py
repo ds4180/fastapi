@@ -21,15 +21,18 @@ MEDIA_TIERS = {
 # 3. 미디어 카테고리 정의
 MEDIA_CATEGORIES = {
     "IMAGE": "image",
+    "VIDEO": "video",
     "DOCUMENT": "document",
     "ARCHIVE": "archive",
 }
 
+VIDEO_EXTENSIONS = {".mp4", ".webm", ".mov", ".m4v", ".ogg"}
 ARCHIVE_EXTENSIONS = {".zip", ".tar", ".gz", ".7z", ".rar"}
 
 # 4. 네이밍 접두어 (Prefix) - 숨김/격리는 '.' 접두어 적용
 PREFIX = {
     "IMAGE": "IMG_",
+    "VIDEO": "VID_",
     "DOC": "DOC_",
     "THUMB": "TMB_",
     "DELETE": ".DEL_",
@@ -54,5 +57,6 @@ MEDIA_THUMB_CONFIG = {
 MAX_FILE_SIZE = 100 * 1024 * 1024
 ALLOWED_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp",
+    ".mp4", ".webm", ".mov", ".m4v",
     ".pdf", ".docx", ".xlsx", ".zip", ".hwp", ".txt", ".csv",
 }

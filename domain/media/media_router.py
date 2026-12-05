@@ -6,6 +6,7 @@
   본 라우터는 HTTP 입출력, AppRegistry('media') 거버넌스 인가 가드, 감사로그 기록만 담당합니다.
 """
 
+import os
 from datetime import datetime
 from typing import List, Optional
 from urllib.parse import quote
@@ -61,6 +62,7 @@ check_media_admin_write = require_app_permission("media", action="write")
 def media_secure_serve(
     asset_id: int,
     size: Optional[str] = None,
+    download: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -82,10 +84,17 @@ def media_secure_serve(
 
     # 한글·공백 등 비ASCII 파일명에서 HTTP 헤더 latin-1 인코딩 500 오류를 방지하기 위해 URI 인코딩
     encoded_redirect = quote(redirect_path, safe="/")
+    raw_name = (asset.original_name or os.path.basename(redirect_path) or "file").replace("\r", "").replace("\n", "")
+    _, ext = os.path.splitext(raw_name)
+    ascii_fallback = f"download{ext}" if ext else "download"
+    encoded_filename = quote(raw_name, safe="")
+    disposition_type = "attachment" if download else "inline"
+
     return Response(
         headers={
             "X-Accel-Redirect": encoded_redirect,
             "Content-Type": content_type,
+            "Content-Disposition": f'{disposition_type}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_filename}',
             "X-Content-Type-Options": "nosniff",
         }
     )

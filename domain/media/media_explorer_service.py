@@ -49,7 +49,16 @@ EXT_CONTENT_TYPES = {
     "gif": "image/gif",
     "svg": "image/svg+xml",
     "pdf": "application/pdf",
+    "txt": "text/plain; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "log": "text/plain; charset=utf-8",
+    "json": "application/json; charset=utf-8",
     "mp4": "video/mp4",
+    "webm": "video/webm",
+    "mov": "video/quicktime",
+    "m4v": "video/mp4",
+    "ogg": "video/ogg",
     "zip": "application/zip",
 }
 
@@ -125,7 +134,10 @@ def resolve_best_fallback_abs(asset: MediaAsset) -> Tuple[Optional[str], str, bo
 
 def guess_content_type(rel_path: str, fallback_mime: Optional[str] = None) -> str:
     ext = (rel_path.rsplit(".", 1)[-1] if "." in rel_path else "").lower()
-    return EXT_CONTENT_TYPES.get(ext) or fallback_mime or "application/octet-stream"
+    mime = EXT_CONTENT_TYPES.get(ext) or fallback_mime or "application/octet-stream"
+    if mime.lower().startswith("text/") and "charset=" not in mime.lower():
+        return f"{mime}; charset=utf-8"
+    return mime
 
 
 def resolve_secure_serve_response(

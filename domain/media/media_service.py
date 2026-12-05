@@ -51,9 +51,31 @@ def media_get_access_level(user: User, app_id: str, db: Optional[Session] = None
     return "PUBLIC"
 
 
+TEXT_UTF8_NORMALIZE_EXTENSIONS = {".txt", ".csv", ".md", ".log"}
+
+
+def normalize_text_bytes_to_utf8(content: bytes, file_ext_lower: str) -> bytes:
+    """
+    Windows ANSI(CP949/EUC-KR)로 저장된 텍스트(.txt/.csv/.md/.log) 업로드 시
+    UTF-8로 정규화하여 브라우저/PWA 미리보기 및 다운로드 시 한글 깨짐을 방지합니다.
+    """
+    if file_ext_lower not in TEXT_UTF8_NORMALIZE_EXTENSIONS or not content:
+        return content
+    try:
+        content.decode("utf-8")
+        return content
+    except UnicodeDecodeError:
+        try:
+            return content.decode("cp949").encode("utf-8")
+        except UnicodeDecodeError:
+            return content
+
+
 def classify_media_category(mime_type: str, file_ext_lower: str) -> str:
     if (mime_type or "").startswith("image/"):
         return config.MEDIA_CATEGORIES["IMAGE"]
+    if (mime_type or "").startswith("video/") or file_ext_lower in config.VIDEO_EXTENSIONS:
+        return config.MEDIA_CATEGORIES["VIDEO"]
     if file_ext_lower in config.ARCHIVE_EXTENSIONS:
         return config.MEDIA_CATEGORIES["ARCHIVE"]
     return config.MEDIA_CATEGORIES["DOCUMENT"]
@@ -138,6 +160,7 @@ async def media_process_upload(
         file_ext_upper = raw_ext.upper()
         mime_type = file.content_type or "application/octet-stream"
         category = classify_media_category(mime_type, raw_ext.lower())
+        content = normalize_text_bytes_to_utf8(content, raw_ext.lower())
 
         if sub_path:
             tier_folder = config.MEDIA_TIERS.get(final_access_level, "PUBLIC")
@@ -164,7 +187,8 @@ async def media_process_upload(
         os.chmod(abs_file_path, 0o644)
 
         file_size = len(content)
-        expires_at = (datetime.now() + timedelta(days=keep_days)).isoformat() if auto_expiry else None
+        is_image_asset = category == config.MEDIA_CATEGORIES["IMAGE"]
+        expires_at = (datetime.now() + timedelta(days=keep_days)).isoformat() if (auto_expiry and is_image_asset) else None
         meta_info = {
             "original_name": original_name,
             "has_original": True,

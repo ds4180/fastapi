@@ -32,6 +32,7 @@ DEFAULT_TAB_LABELS: Dict[str, str] = {
 
 DEFAULT_ALLOWED_EXTENSIONS: List[str] = [
     ".jpg", ".jpeg", ".png", ".gif", ".webp",
+    ".mp4", ".webm", ".mov", ".m4v",
     ".pdf", ".docx", ".xlsx", ".zip", ".hwp", ".txt", ".csv",
 ]
 
