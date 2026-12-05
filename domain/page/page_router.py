@@ -7,7 +7,7 @@ from core.audit import safe_log_audit
 from core.deps import require_app_permission
 from core.permission import can_access_page
 from core.view_counter import should_count_view
-from models import User
+from models import User, AuditLog
 from typing import List, Optional
 from datetime import datetime
 
@@ -157,5 +157,56 @@ def get_page_detail(
     # 조회수 증가 (편집 모드 제외 + Redis 24시간 TTL 중복 방지)
     if count_view and should_count_view("page", db_page.slug, request, current_user):
         page_crud.increment_view_count(db, db_page)
+        safe_log_audit(
+            db=db,
+            app_id="page",
+            log_type="ACCESS",
+            action="PAGE_VIEW",
+            title=f"페이지 열람: {db_page.title} ({db_page.slug})",
+            user=current_user,
+            resource_type="page",
+            resource_id=str(db_page.slug),
+            metadata={
+                "page_id": db_page.id,
+                "slug": db_page.slug,
+                "real_name": getattr(current_user, "real_name", None) if current_user else None,
+            },
+        )
     
     return db_page
+
+
+@router.get("/admin/viewers/{slug}")
+def get_page_viewers(
+    slug: str,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(check_page_admin_read),
+):
+    """[관리자용] 특정 페이지(slug)를 열람한 사용자 아이디·이름·시각 이력 조회"""
+    safe_limit = max(1, min(200, limit))
+    logs = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.app_id == "page",
+            AuditLog.action == "PAGE_VIEW",
+            AuditLog.resource_id == slug,
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(safe_limit)
+        .all()
+    )
+    items = []
+    for row in logs:
+        meta = row.metadata_json if isinstance(row.metadata_json, dict) else {}
+        items.append(
+            {
+                "id": row.id,
+                "user_id": row.user_id,
+                "username": row.username or "비로그인",
+                "real_name": meta.get("real_name") or row.username or "비로그인",
+                "ip_address": row.ip_address,
+                "viewed_at": row.created_at.isoformat() if row.created_at else None,
+            }
+        )
+    return {"slug": slug, "count": len(items), "viewers": items}
