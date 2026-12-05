@@ -638,6 +638,10 @@ def get_runtime_widget_policies(db: Session, user_rank: int) -> Dict[str, Dict[s
         result[w["widget_id"]] = {
             "engine_id": w["engine_id"],
             "is_builtin": bool(w.get("is_builtin", False)),
+            "label": w.get("label") or w["widget_id"],
+            "category": w.get("category") or "layout",
+            "icon": w.get("icon") or "ph:puzzle-piece-bold",
+            "description": w.get("description") or "",
             "is_active": is_active,
             "min_read_rank": min_rank,
             "allowed": allowed,
