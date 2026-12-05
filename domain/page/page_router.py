@@ -181,7 +181,7 @@ def get_page_viewers(
     slug: str,
     limit: int = 50,
     db: Session = Depends(get_db),
-    current_admin: User = Depends(check_page_admin_read),
+    current_admin: User = Depends(check_page_admin),
 ):
     """[관리자용] 특정 페이지(slug)를 열람한 사용자 아이디·이름·시각 이력 조회"""
     safe_limit = max(1, min(200, limit))
