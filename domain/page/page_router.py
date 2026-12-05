@@ -155,9 +155,12 @@ def get_page_detail(
     if db_page.published_at > datetime.now():
         raise HTTPException(status_code=403, detail="공개 예정인 페이지입니다.")
         
-    # 조회수 증가 (편집 모드 제외 + Redis 24시간 TTL 중복 방지)
+    # 1) 조회수 증가 (편집 모드 제외 + Redis 24시간 TTL 중복 방지)
     if count_view and should_count_view("page", db_page.slug, request, current_user):
         page_crud.increment_view_count(db, db_page)
+
+    # 2) 열람자 이력 기록 (조회수와 별도 Redis 키 'page_log' + 10분 TTL 중복 방지)
+    if count_view and should_count_view("page_log", db_page.slug, request, current_user, ttl_seconds=600):
         safe_log_audit(
             db=db,
             app_id="page",
