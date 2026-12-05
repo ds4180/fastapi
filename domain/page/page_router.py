@@ -7,9 +7,10 @@ from core.audit import safe_log_audit
 from core.deps import require_app_permission
 from core.permission import can_access_page
 from core.view_counter import should_count_view
-from models import User, AuditLog
+from models import User, AuditLog, BiometricAuthLog
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
+from pydantic import BaseModel
 
 router = APIRouter(
     prefix="/v1/page",
@@ -210,3 +211,118 @@ def get_page_viewers(
             }
         )
     return {"slug": slug, "count": len(items), "viewers": items}
+
+
+class PageReadConfirmPayload(BaseModel):
+    method: str = "button"  # "button" | "biometric"
+    title: Optional[str] = None
+    device_name: Optional[str] = None
+
+
+def _build_confirm_status(db: Session, confirm_key: str, current_user: Optional[User]) -> dict:
+    logs = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.app_id == "page",
+            AuditLog.action == "PAGE_READ_CONFIRM",
+            AuditLog.resource_id == confirm_key,
+        )
+        .order_by(AuditLog.created_at.desc())
+        .all()
+    )
+    unique_users = set()
+    my_confirm = None
+    for row in logs:
+        if row.user_id is not None:
+            unique_users.add(row.user_id)
+        if current_user and row.user_id == current_user.id and my_confirm is None:
+            meta = row.metadata_json if isinstance(row.metadata_json, dict) else {}
+            my_confirm = {
+                "method": meta.get("method", "button"),
+                "device_name": meta.get("device_name"),
+                "confirmed_at": row.created_at.isoformat() if row.created_at else None,
+            }
+
+    return {
+        "confirm_key": confirm_key,
+        "confirmed": my_confirm is not None,
+        "method": my_confirm["method"] if my_confirm else None,
+        "device_name": my_confirm["device_name"] if my_confirm else None,
+        "confirmed_at": my_confirm["confirmed_at"] if my_confirm else None,
+        "total_count": len(unique_users),
+    }
+
+
+@router.get("/confirm/{confirm_key}")
+def get_page_read_confirm_status(
+    confirm_key: str,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """특정 문서/페이지(confirm_key)에 대한 현재 사용자의 필독 확인 상태 및 전체 확인 인원 조회"""
+    safe_key = confirm_key.strip()[:120]
+    if not safe_key:
+        raise HTTPException(status_code=400, detail="유효한 확인 키가 필요합니다.")
+    return _build_confirm_status(db, safe_key, current_user)
+
+
+@router.post("/confirm/{confirm_key}")
+def submit_page_read_confirm(
+    confirm_key: str,
+    payload: PageReadConfirmPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """필독 확인(일반 버튼 또는 WebAuthn 지문 서명) 기록"""
+    safe_key = confirm_key.strip()[:120]
+    if not safe_key:
+        raise HTTPException(status_code=400, detail="유효한 확인 키가 필요합니다.")
+
+    method = "biometric" if payload.method == "biometric" else "button"
+    verified_device = (payload.device_name or "").strip() or None
+
+    if method == "biometric":
+        # 최근 120초 이내 WebAuthn 지문 서명 검증 통과 이력 서버측 교차 검증
+        cutoff = datetime.now() - timedelta(seconds=120)
+        recent_bio = (
+            db.query(BiometricAuthLog)
+            .filter(
+                BiometricAuthLog.user_id == current_user.id,
+                BiometricAuthLog.status == "SUCCESS",
+                BiometricAuthLog.created_at >= cutoff,
+            )
+            .order_by(BiometricAuthLog.created_at.desc())
+            .first()
+        )
+        if not recent_bio:
+            raise HTTPException(
+                status_code=403,
+                detail="유효한 지문인식 서명 기록이 확인되지 않았습니다. 지문 인증을 다시 진행해 주세요.",
+            )
+        if not verified_device and recent_bio.device_name:
+            verified_device = recent_bio.device_name
+
+    # 이미 동일 방식으로 확인했는지 체크 (일반 확인 → 지문 서명 업그레이드는 허용)
+    existing = _build_confirm_status(db, safe_key, current_user)
+    if existing["confirmed"] and (existing["method"] == "biometric" or method == "button"):
+        return existing
+
+    label_title = (payload.title or safe_key).strip()[:120]
+    method_label = "지문인식 서명" if method == "biometric" else "필독 확인"
+    safe_log_audit(
+        db=db,
+        app_id="page",
+        log_type="ACTION",
+        action="PAGE_READ_CONFIRM",
+        title=f"{method_label}: {label_title} ({safe_key})",
+        user=current_user,
+        resource_type="page_confirm",
+        resource_id=safe_key,
+        metadata={
+            "method": method,
+            "device_name": verified_device,
+            "title": label_title,
+            "real_name": getattr(current_user, "real_name", None),
+        },
+    )
+    return _build_confirm_status(db, safe_key, current_user)
