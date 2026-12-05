@@ -114,6 +114,7 @@ from domain.v1.schedule import router as schedule_router # [통합 일정 관리
 from domain.v1.comment import comment_router
 from domain.v1.reaction import reaction_router
 from domain.v1.read_receipt import read_receipt_router
+from domain.v1.service_entry import service_entry_router
 from domain.page import page_router
 
 app = FastAPI(lifespan=lifespan)
@@ -372,6 +373,7 @@ app.include_router(schedule_router) # [통합 일정 관리 라우터]
 app.include_router(comment_router.router)
 app.include_router(reaction_router.router)
 app.include_router(read_receipt_router.router)
+app.include_router(service_entry_router.router)
 app.include_router(page_router.router)
 
 
