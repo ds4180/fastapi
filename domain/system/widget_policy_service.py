@@ -19,7 +19,17 @@ from models import SystemConfig
 
 WIDGET_REGISTRY_CONFIG_KEY = "widget_registry"
 WIDGET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
-SUPPORTED_ENGINES = {"board-recent", "slider", "chart", "pdf-embed", "video-embed", "html-template"}
+SUPPORTED_ENGINES = {
+    "board-recent",
+    "kpi-grid",
+    "tabs",
+    "schedule-upcoming",
+    "slider",
+    "chart",
+    "pdf-embed",
+    "video-embed",
+    "html-template",
+}
 
 DEFAULT_WIDGET_POLICIES: List[Dict[str, Any]] = [
     {
@@ -37,6 +47,70 @@ DEFAULT_WIDGET_POLICIES: List[Dict[str, Any]] = [
         "default_props": {"slug": "notice", "limit": 5, "layout": "list"},
         "html_template": "",
         "sample_html": '<div data-widget="board-recent" data-slug="notice" data-limit="5" data-title="📢 최신 공지사항"></div>',
+    },
+    {
+        "widget_id": "kpi-grid",
+        "engine_id": "kpi-grid",
+        "is_builtin": True,
+        "label": "KPI / 현황 숫자 카드",
+        "category": "data",
+        "icon": "ph:chart-line-up-bold",
+        "selector": '[data-widget="kpi-grid"]',
+        "description": "공지·대시보드 페이지 상단에 핵심 지표 2~4개를 반응형 숫자 카드로 배치합니다.",
+        "is_active": True,
+        "min_read_rank": 0,
+        "show_in_editor": True,
+        "default_props": {
+            "title": "금월 운영 현황",
+            "items": [
+                {"label": "금월 무사고", "value": "28일", "sub": "목표 30일", "tone": "emerald", "icon": "ph:shield-check-bold"},
+                {"label": "정상 운행률", "value": "99.4%", "sub": "전월 대비 +0.2%", "tone": "blue", "icon": "ph:bus-bold"},
+                {"label": "공지 확인률", "value": "94%", "sub": "전 직원 기준", "tone": "violet", "icon": "ph:check-circle-bold"},
+                {"label": "대기 민원", "value": "0건", "sub": "전원 처리 완료", "tone": "amber", "icon": "ph:bell-ringing-bold"},
+            ],
+        },
+        "html_template": "",
+        "sample_html": '<div data-widget="kpi-grid" data-title="📊 금월 운영 현황"></div>',
+    },
+    {
+        "widget_id": "tabs",
+        "engine_id": "tabs",
+        "is_builtin": True,
+        "label": "탭 / 단계별 매뉴얼",
+        "category": "layout",
+        "icon": "ph:tabs-bold",
+        "selector": '[data-widget="tabs"]',
+        "description": "긴 안내문이나 업무 매뉴얼을 깔끔한 탭 또는 단계별(steps) UI로 전환해 보여줍니다.",
+        "is_active": True,
+        "min_read_rank": 0,
+        "show_in_editor": True,
+        "default_props": {
+            "title": "업무 이용 가이드",
+            "mode": "steps",
+            "items": [
+                {"label": "로그인", "content": "<p>부여받은 아이디와 비밀번호 또는 생체인증(패스키)으로 로그인합니다.</p>"},
+                {"label": "배차 확인", "content": "<p>하단 퀵 메뉴에서 <strong>배차표</strong>를 열어 오늘 노선과 차량을 확인합니다.</p>"},
+                {"label": "공지·일정", "content": "<p>중요 공지사항과 다가오는 사내 일정을 수시로 확인합니다.</p>"},
+            ],
+        },
+        "html_template": "",
+        "sample_html": '<div data-widget="tabs" data-mode="steps" data-title="📘 업무 이용 가이드"></div>',
+    },
+    {
+        "widget_id": "schedule-upcoming",
+        "engine_id": "schedule-upcoming",
+        "is_builtin": True,
+        "label": "일정 미니 위젯 (실시간)",
+        "category": "live",
+        "icon": "ph:calendar-dots-bold",
+        "selector": '[data-widget="schedule-upcoming"]',
+        "description": "다가오는 사내 일정 N건을 실시간 조회하여 D-Day 배지와 함께 자동 표시합니다.",
+        "is_active": True,
+        "min_read_rank": 0,
+        "show_in_editor": True,
+        "default_props": {"title": "📅 다가오는 사내 일정", "limit": 5, "days": 30, "category": "ALL"},
+        "html_template": "",
+        "sample_html": '<div data-widget="schedule-upcoming" data-limit="5" data-days="30" data-title="📅 다가오는 사내 일정"></div>',
     },
     {
         "widget_id": "slider",
