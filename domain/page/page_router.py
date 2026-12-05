@@ -387,3 +387,120 @@ def get_page_read_confirmers(
         "total_count": len(items),
         "confirmers": items,
     }
+
+
+class PageApprovalPayload(BaseModel):
+    status: str = "APPROVED"  # "APPROVED" | "REJECTED" | "PENDING"
+    comment: Optional[str] = ""
+    title: Optional[str] = None
+    min_approve_rank: Optional[int] = 4
+
+
+def _build_page_approval_summary(db: Session, approval_key: str, current_user: Optional[User]) -> dict:
+    logs = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.app_id == "page",
+            AuditLog.action == "PAGE_APPROVAL",
+            AuditLog.resource_id == approval_key,
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    seen_users = set()
+    entries = []
+    counts = {"APPROVED": 0, "REJECTED": 0, "PENDING": 0}
+    my_entry = None
+    for row in logs:
+        if row.user_id is not None:
+            if row.user_id in seen_users:
+                continue
+            seen_users.add(row.user_id)
+        meta = row.metadata_payload if isinstance(row.metadata_payload, dict) else {}
+        st = str(meta.get("status") or "PENDING").upper()
+        if st not in counts:
+            st = "PENDING"
+        counts[st] += 1
+        item = {
+            "id": row.id,
+            "user_id": row.user_id,
+            "username": meta.get("username") or "",
+            "display_name": row.user_summary or meta.get("real_name") or meta.get("username") or "관리자",
+            "status": st,
+            "comment": meta.get("comment") or "",
+            "decided_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        entries.append(item)
+        if current_user and row.user_id == current_user.id and my_entry is None:
+            my_entry = item
+
+    latest_status = entries[0]["status"] if entries else "PENDING"
+    return {
+        "approval_key": approval_key,
+        "latest_status": latest_status,
+        "counts": counts,
+        "entries": entries,
+        "my_entry": my_entry,
+    }
+
+
+@router.get("/approval/{approval_key}")
+def get_page_approval_status(
+    approval_key: str,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """페이지 내 승인·결재 위젯 상태 및 결재 이력 조회"""
+    safe_key = approval_key.strip()[:120]
+    if not safe_key:
+        raise HTTPException(status_code=400, detail="유효한 결재 키가 필요합니다.")
+    return _build_page_approval_summary(db, safe_key, current_user)
+
+
+@router.post("/approval/{approval_key}")
+def submit_page_approval(
+    approval_key: str,
+    payload: PageApprovalPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """페이지 내 승인·결재 위젯 결재 처리 (승인/반려/보류)"""
+    safe_key = approval_key.strip()[:120]
+    if not safe_key:
+        raise HTTPException(status_code=400, detail="유효한 결재 키가 필요합니다.")
+
+    req_rank = max(1, min(9, int(payload.min_approve_rank or 4)))
+    if current_user.rank() < req_rank:
+        raise HTTPException(
+            status_code=403,
+            detail=f"결재 권한이 없습니다. (최소 Lv.{req_rank} 이상 필요)",
+        )
+
+    st = (payload.status or "APPROVED").strip().upper()
+    if st not in {"APPROVED", "REJECTED", "PENDING"}:
+        raise HTTPException(status_code=400, detail="유효하지 않은 결재 상태입니다.")
+
+    label_title = (payload.title or safe_key).strip()[:120]
+    comment_text = (payload.comment or "").strip()[:300]
+    status_kr = "승인" if st == "APPROVED" else "반려" if st == "REJECTED" else "보류"
+
+    safe_log_audit(
+        db=db,
+        app_id="page",
+        log_type="CHANGE",
+        action="PAGE_APPROVAL",
+        title=f"페이지 결재 ({status_kr}): {label_title}",
+        user=current_user,
+        resource_type="page_approval",
+        resource_id=safe_key,
+        message=comment_text or None,
+        metadata={
+            "status": st,
+            "comment": comment_text,
+            "title": label_title,
+            "username": getattr(current_user, "username", None),
+            "real_name": getattr(current_user, "real_name", None),
+        },
+    )
+    return _build_page_approval_summary(db, safe_key, current_user)
