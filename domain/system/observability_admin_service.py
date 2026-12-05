@@ -150,12 +150,28 @@ def get_observability_summary_data(db: Session) -> ObservabilitySummaryRes:
     )
 
 
+def _parse_filter_dt(raw: Optional[str], end_of_day: bool = False) -> Optional[datetime]:
+    if not raw or not raw.strip():
+        return None
+    s = raw.strip()
+    try:
+        if len(s) == 10:  # YYYY-MM-DD
+            dt = datetime.strptime(s, "%Y-%m-%d")
+            return dt.replace(hour=23, minute=59, second=59, microsecond=999999) if end_of_day else dt
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
 def _apply_audit_log_filters(
     q,
     app_id: Optional[str] = None,
     log_type: Optional[str] = None,
     severity: Optional[str] = None,
     user_id: Optional[int] = None,
+    action: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     search: Optional[str] = None,
 ):
     if app_id:
@@ -166,6 +182,18 @@ def _apply_audit_log_filters(
         q = q.filter(AuditLog.severity == severity.upper())
     if user_id:
         q = q.filter(AuditLog.user_id == user_id)
+    if action and action.strip():
+        act = action.strip().upper()
+        if act.endswith("*"):
+            q = q.filter(AuditLog.action.ilike(f"{act[:-1]}%"))
+        else:
+            q = q.filter(AuditLog.action == act)
+    dt_start = _parse_filter_dt(start_date, end_of_day=False)
+    if dt_start:
+        q = q.filter(AuditLog.created_at >= dt_start)
+    dt_end = _parse_filter_dt(end_date, end_of_day=True)
+    if dt_end:
+        q = q.filter(AuditLog.created_at <= dt_end)
     if search and search.strip():
         search_pattern = f"%{search.strip()}%"
         q = q.filter(
@@ -174,6 +202,7 @@ def _apply_audit_log_filters(
                 AuditLog.message.ilike(search_pattern),
                 AuditLog.user_summary.ilike(search_pattern),
                 AuditLog.action.ilike(search_pattern),
+                AuditLog.resource_id.ilike(search_pattern),
             )
         )
     return q
@@ -185,6 +214,9 @@ def query_audit_logs_data(
     log_type: Optional[str] = None,
     severity: Optional[str] = None,
     user_id: Optional[int] = None,
+    action: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     query: Optional[str] = None,
     page: int = 1,
     page_size: Optional[int] = None,
@@ -201,6 +233,9 @@ def query_audit_logs_data(
         log_type=log_type,
         severity=severity,
         user_id=user_id,
+        action=action,
+        start_date=start_date,
+        end_date=end_date,
         search=query,
     )
 
@@ -220,12 +255,41 @@ def query_audit_logs_data(
     )
 
 
+def _summarize_audit_metadata(meta: Any) -> Tuple[str, str]:
+    """AuditLog.metadata_payload에서 CSV 보고서용 (인증/방식, 기기/부가정보) 요약을 추출합니다."""
+    if not isinstance(meta, dict) or not meta:
+        return "", ""
+    raw_method = str(meta.get("method") or "").strip().lower()
+    method_label = (
+        "지문서명"
+        if raw_method == "biometric"
+        else "일반확인"
+        if raw_method == "button"
+        else raw_method
+    )
+    parts: List[str] = []
+    if meta.get("device_name"):
+        parts.append(f"기기={meta['device_name']}")
+    if meta.get("slug"):
+        parts.append(f"슬러그={meta['slug']}")
+    if meta.get("username"):
+        parts.append(f"ID={meta['username']}")
+    if meta.get("real_name"):
+        parts.append(f"이름={meta['real_name']}")
+    if meta.get("count") is not None:
+        parts.append(f"건수={meta['count']}")
+    return method_label, " / ".join(parts)
+
+
 def export_audit_logs_csv_data(
     db: Session,
     app_id: Optional[str] = None,
     log_type: Optional[str] = None,
     severity: Optional[str] = None,
     user_id: Optional[int] = None,
+    action: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     query: Optional[str] = None,
     limit: Optional[int] = None,
 ) -> Tuple[bytes, int, str]:
@@ -246,6 +310,9 @@ def export_audit_logs_csv_data(
         log_type=log_type,
         severity=severity,
         user_id=user_id,
+        action=action,
+        start_date=start_date,
+        end_date=end_date,
         search=query,
     )
     logs = q.order_by(AuditLog.created_at.desc()).limit(eff_limit).all()
@@ -267,10 +334,13 @@ def export_audit_logs_csv_data(
             "상세 메시지",
             "리소스 유형",
             "리소스 ID",
+            "인증/방식",
+            "기기/부가정보",
         ]
     )
 
     for item in logs:
+        method_label, meta_summary = _summarize_audit_metadata(item.metadata_payload)
         writer.writerow(
             [
                 item.id,
@@ -285,6 +355,8 @@ def export_audit_logs_csv_data(
                 item.message or "",
                 item.resource_type or "",
                 item.resource_id or "",
+                method_label,
+                meta_summary,
             ]
         )
 
