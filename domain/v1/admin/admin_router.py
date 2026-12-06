@@ -53,7 +53,6 @@ from domain.v1.admin.routers.service_admin_router import (
     check_service_admin_write,
 )
 from domain.v1.admin.routers.user_admin_router import (
-    check_user_admin,
     check_user_admin_read,
     check_user_admin_write,
 )
