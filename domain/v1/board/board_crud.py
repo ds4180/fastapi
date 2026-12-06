@@ -223,6 +223,7 @@ def get_post_list(
     category: str = "",
     use_pin: bool = True,
     board: Optional[BoardConfig] = None,
+    status_filter: str = "",
 ):
     if board is None:
         board = db.query(BoardConfig).filter(BoardConfig.id == board_id).first()
@@ -255,14 +256,23 @@ def get_post_list(
     all_posts = query.order_by(order_clause, Post.id.desc()).all()
 
     cat_filter = (category or "").strip()
+    st_filter = (status_filter or "").strip().lower()
+    now_dt = datetime.now()
     admin_rank = get_board_admin_rank(db)
     visible_posts: List[Post] = []
     for p in all_posts:
         if not can_view_post(p, user, board, db=db, admin_rank=admin_rank):
             continue
+        p_extra = p.extra_data if isinstance(p.extra_data, dict) else {}
         if cat_filter and cat_filter != "전체":
-            p_extra = p.extra_data if isinstance(p.extra_data, dict) else {}
             if str(p_extra.get("category") or "").strip() != cat_filter:
+                continue
+        if st_filter == "draft":
+            if (p.status or "").strip().lower() != "draft":
+                continue
+        elif st_filter == "scheduled":
+            pub_dt = _parse_iso_dt(p_extra.get("publish_at"))
+            if not pub_dt or pub_dt <= now_dt:
                 continue
         visible_posts.append(p)
 

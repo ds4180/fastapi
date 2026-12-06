@@ -74,6 +74,7 @@ def _load_board_app_data(
         return result
 
     category = request.query_params.get("category", "")
+    status_filter = request.query_params.get("status_filter", "")
     total, posts = board_crud.get_post_list(
         db,
         board_id=board.id,
@@ -84,6 +85,7 @@ def _load_board_app_data(
         sort=sort,
         category=category,
         use_pin=board_crud.is_board_pin_enabled(board.options),
+        status_filter=status_filter,
     )
     result["instance"] = {"posts": posts, "total": total}
     result["bindings"] = resolve_board_services(db, board, user=current_user)
