@@ -5,7 +5,6 @@ from pywebpush import webpush, WebPushException
 from typing import Iterable, Optional, Callable, Any
 import json
 import os
-import threading
 import logging
 from database import SessionLocal
 
@@ -325,37 +324,25 @@ _FN_TO_PUSH_MODE = {
 
 def dispatch_push_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
     """
-    [v3.8 큐 기반 비동기 푸시 디스패처]
-    - 표준 send_push_to_* 함수 호출을 자동으로 SystemTask('WEB_PUSH') 큐에 적재하여
-      워커가 순차 발송·재시도·이력 관제를 수행하도록 전환합니다.
-    - 커스텀 함수이거나 큐 적재 예외 시에만 기존 데몬 스레드로 안전 폴백합니다.
+    [큐 기반 비동기 푸시 디스패처 (WEB_PUSH 단일화)]
+    - 모든 표준 send_push_to_* 호출을 SystemTask('WEB_PUSH') 큐에 적재하여
+      워커가 순차 발송·재시도·이력 관제를 수행하도록 강제합니다. (데몬 스레드 폴백 제거)
     """
     mode = _FN_TO_PUSH_MODE.get(getattr(fn, "__name__", ""))
-    if mode:
-        try:
-            import inspect
+    if not mode:
+        raise ValueError(f"WEB_PUSH 큐로 지원하지 않는 푸시 함수입니다: {getattr(fn, '__name__', fn)}")
 
-            bound = inspect.signature(fn).bind_partial(*args, **kwargs)
-            bound.apply_defaults()
-            raw_args = dict(bound.arguments)
-            passed_db = raw_args.pop("db", None)
-            # JSON 직렬화 안전 정규화 (set/tuple -> list)
-            clean_payload = {
-                k: (list(v) if isinstance(v, (set, tuple)) else v)
-                for k, v in raw_args.items()
-            }
-            enqueue_web_push(mode=mode, payload=clean_payload, db=passed_db)
-            return
-        except Exception as e:
-            logger.warning(f"WEB_PUSH 태스크 큐 적재 실패, 데몬 스레드 폴백: {e}")
+    import inspect
 
-    def _runner():
-        try:
-            fn(*args, **kwargs)
-        except Exception as e:
-            logger.warning(f"비동기 푸시 발송 오류: {e}")
-
-    threading.Thread(target=_runner, daemon=True).start()
+    bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+    bound.apply_defaults()
+    raw_args = dict(bound.arguments)
+    passed_db = raw_args.pop("db", None)
+    clean_payload = {
+        k: (list(v) if isinstance(v, (set, tuple)) else v)
+        for k, v in raw_args.items()
+    }
+    enqueue_web_push(mode=mode, payload=clean_payload, db=passed_db)
 
 
 def send_to_all_subscribers(db: Session):

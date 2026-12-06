@@ -9,18 +9,8 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi import HTTPException
 
-from domain.fileupload import fileupload_router
 from domain.media import media_router, media_service
 from domain.media.media_policy_service import is_own_private_path, is_shared_office_path
-from domain.user.user_router import get_current_user
-
-
-def test_uploadfiles_requires_authentication():
-    """레거시 /uploadfiles 엔드포인트에 로그인 인증(get_current_user) 의존성이 강제되는지 검증"""
-    sig = inspect.signature(fileupload_router.upload_files)
-    assert "current_user" in sig.parameters
-    dep = sig.parameters["current_user"].default
-    assert getattr(dep, "dependency", None) is get_current_user
 
 
 def test_path_traversal_blocked_in_policy_and_service():

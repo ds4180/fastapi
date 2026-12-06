@@ -84,7 +84,7 @@ def media_secure_serve(
 
     # 한글·공백 등 비ASCII 파일명에서 HTTP 헤더 latin-1 인코딩 500 오류를 방지하기 위해 URI 인코딩
     encoded_redirect = quote(redirect_path, safe="/")
-    raw_name = (asset.original_name or os.path.basename(redirect_path) or "file").replace("\r", "").replace("\n", "")
+    raw_name = (getattr(asset, "original_name", None) or os.path.basename(redirect_path) or "file").replace("\r", "").replace("\n", "")
     _, ext = os.path.splitext(raw_name)
     ascii_fallback = f"download{ext}" if ext else "download"
     encoded_filename = quote(raw_name, safe="")
