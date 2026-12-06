@@ -5,7 +5,6 @@ from sqlalchemy.orm import Session
 from core.audit import safe_log_audit
 from core.deps import get_current_user, require_any_app_permission, require_app_permission
 from database import get_db
-from domain.system.app_service import migrate_boards_to_board
 from domain.v1.admin import admin_schema
 from models import AppRegistry, User
 
@@ -18,7 +17,6 @@ check_app_admin_read = require_any_app_permission(["apps", "menu"], action="read
 @router.get("/apps", response_model=List[admin_schema.AppRegistrySchema])
 def get_all_apps(db: Session = Depends(get_db), admin: User = Depends(check_app_admin_read)):
     """시스템에 등록된 모든 App 엔진 목록 조회 (관리자용)"""
-    migrate_boards_to_board(db)
     return db.query(AppRegistry).order_by(AppRegistry.app_id).all()
 
 
@@ -35,7 +33,6 @@ def get_app_detail(
       get_current_user를 요구합니다.
     - 하위 호환을 위해 'admin_' 접두사가 붙은 app_id 조회 시 접두사를 제거한 식별자도 fallback 탐색합니다.
     """
-    migrate_boards_to_board(db)
     db_app = db.query(AppRegistry).filter(AppRegistry.app_id == app_id).first()
     if not db_app and app_id.startswith("admin_"):
         db_app = db.query(AppRegistry).filter(

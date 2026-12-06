@@ -1,10 +1,18 @@
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Depends
+from typing import Optional
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
-from core.deps import require_app_permission
+from core.deps import get_current_user
+from core.exceptions import AccessDeniedError
+from core.permission import (
+    ROOT_RANK,
+    can_access_app,
+    extract_groups_for_action,
+    get_user_groups,
+    get_user_rank,
+)
 from database import get_db
-from domain.system.app_service import migrate_boards_to_board
 from models import (
     AppRegistry,
     AuditLog,
@@ -20,7 +28,226 @@ from models import (
 
 router = APIRouter()
 
-check_admin = require_app_permission("dashboard", action="read")
+_ADMIN_PATH_ALIASES = {
+    "/v1/admin/dashboard": "/v1/admin",
+    "/v1/admin/boards": "/v1/admin/board",
+    "/v1/admin/sessions": "/v1/admin/observability",
+}
+
+
+def evaluate_admin_dashboard_access(
+    db: Session,
+    current_user: User,
+    all_apps: Optional[list] = None,
+) -> dict:
+    """
+    [관리자 관제탑(/v1/admin) 진입 권한 통합 판별 (SSOT)]
+    - root(Lv.9): 무조건 허용
+    - dashboard 비활성화(Kill-Switch) 또는 dashboard.deny_groups 소속: 즉시 차단 (Deny-Wins)
+    - dashboard 자체 권한 충족 OR 하위 /v1/admin/* 앱 중 1개 이상 읽기 권한 보유(예: Lv.3 위임 앱): 허용
+    """
+    if all_apps is None:
+        all_apps = db.query(AppRegistry).all()
+
+    config_app = next((a for a in all_apps if a.app_id == "config"), None)
+    can_manage_system = (
+        get_user_rank(current_user) == ROOT_RANK
+        or (config_app is not None and can_access_app(current_user, config_app, action="write"))
+    )
+
+    if get_user_rank(current_user) == ROOT_RANK:
+        return {
+            "can_access_admin": True,
+            "reason": "root",
+            "accessible_apps": ["*"],
+            "can_manage_system": True,
+        }
+
+    dashboard_app = next((a for a in all_apps if a.app_id == "dashboard"), None)
+
+    if dashboard_app:
+        if getattr(dashboard_app, "is_active", True) is False:
+            return {
+                "can_access_admin": False,
+                "reason": "inactive",
+                "accessible_apps": [],
+                "can_manage_system": can_manage_system,
+            }
+        user_groups = get_user_groups(current_user)
+        deny_groups = extract_groups_for_action(getattr(dashboard_app, "deny_groups", None), "read")
+        if user_groups & deny_groups:
+            return {
+                "can_access_admin": False,
+                "reason": "denied",
+                "accessible_apps": [],
+                "can_manage_system": can_manage_system,
+            }
+
+    accessible_apps = [
+        a.app_id
+        for a in all_apps
+        if a.app_id != "dashboard"
+        and (a.frontend_route or "").startswith("/v1/admin/")
+        and can_access_app(current_user, a, action="read")
+    ]
+
+    if dashboard_app and can_access_app(current_user, dashboard_app, action="read"):
+        return {
+            "can_access_admin": True,
+            "reason": "dashboard",
+            "accessible_apps": accessible_apps,
+            "can_manage_system": can_manage_system,
+        }
+
+    if accessible_apps:
+        return {
+            "can_access_admin": True,
+            "reason": "delegated_app",
+            "accessible_apps": accessible_apps,
+            "can_manage_system": can_manage_system,
+        }
+
+    return {
+        "can_access_admin": False,
+        "reason": "insufficient",
+        "accessible_apps": [],
+        "can_manage_system": can_manage_system,
+    }
+
+
+def evaluate_admin_path_access(
+    db: Session,
+    current_user: User,
+    path: Optional[str] = None,
+) -> dict:
+    """
+    [DB 기반 동적 관리자 경로 인가 판별 (PATH_TO_APP_ID 하드코딩 완전 대체)]
+    - AppRegistry.frontend_route 최장 접두사 매칭으로 하위 경로(/v1/admin/apps/board/instances 등)까지 자동 보호
+    """
+    all_apps = db.query(AppRegistry).all()
+    dash = evaluate_admin_dashboard_access(db, current_user, all_apps=all_apps)
+
+    if not path:
+        return {
+            **dash,
+            "can_access_path": dash["can_access_admin"],
+            "target_app_id": "dashboard",
+            "path_reason": dash["reason"],
+            "current_app": None,
+        }
+
+    norm_path = path.rstrip("/") or "/v1/admin"
+    norm_path = _ADMIN_PATH_ALIASES.get(norm_path, norm_path)
+
+    if norm_path == "/v1/admin":
+        return {
+            **dash,
+            "can_access_path": dash["can_access_admin"],
+            "target_app_id": "dashboard",
+            "path_reason": dash["reason"],
+            "current_app": None,
+        }
+
+    # AppRegistry.frontend_route 최장 접두사 매칭
+    matched_app = None
+    matched_len = -1
+    for app in all_apps:
+        route = (app.frontend_route or "").rstrip("/")
+        if not route.startswith("/v1/admin/"):
+            continue
+        if norm_path == route or norm_path.startswith(route + "/"):
+            if len(route) > matched_len:
+                matched_app = app
+                matched_len = len(route)
+
+    if matched_app is None:
+        return {
+            **dash,
+            "can_access_path": dash["can_access_admin"],
+            "target_app_id": None,
+            "path_reason": dash["reason"] if not dash["can_access_admin"] else "unmapped_admin_path",
+            "current_app": None,
+        }
+
+    app_payload = {
+        "app_id": matched_app.app_id,
+        "name": matched_app.name,
+        "title": matched_app.title,
+        "frontend_route": matched_app.frontend_route,
+        "min_read_rank": matched_app.min_read_rank,
+        "min_write_rank": matched_app.min_write_rank,
+        "is_active": matched_app.is_active,
+    }
+
+    if get_user_rank(current_user) == ROOT_RANK:
+        return {
+            **dash,
+            "can_access_path": True,
+            "target_app_id": matched_app.app_id,
+            "path_reason": "root",
+            "current_app": app_payload,
+        }
+
+    if getattr(matched_app, "is_active", True) is False:
+        return {
+            **dash,
+            "can_access_path": False,
+            "target_app_id": matched_app.app_id,
+            "path_reason": "inactive",
+            "current_app": app_payload,
+        }
+
+    user_groups = get_user_groups(current_user)
+    deny_groups = extract_groups_for_action(getattr(matched_app, "deny_groups", None), "read")
+    if user_groups & deny_groups:
+        return {
+            **dash,
+            "can_access_path": False,
+            "target_app_id": matched_app.app_id,
+            "path_reason": "denied",
+            "current_app": app_payload,
+        }
+
+    if can_access_app(current_user, matched_app, action="read"):
+        return {
+            **dash,
+            "can_access_path": True,
+            "target_app_id": matched_app.app_id,
+            "path_reason": "allowed",
+            "current_app": app_payload,
+        }
+
+    return {
+        **dash,
+        "can_access_path": False,
+        "target_app_id": matched_app.app_id,
+        "path_reason": "insufficient",
+        "current_app": app_payload,
+    }
+
+
+def check_admin(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> User:
+    result = evaluate_admin_dashboard_access(db, current_user)
+    if not result["can_access_admin"]:
+        raise AccessDeniedError(
+            message="'매니져 페이지' 시스템 앱 접근 권한이 없습니다.",
+            resource="dashboard",
+            resource_id=current_user.id,
+        )
+    return current_user
+
+
+@router.get("/access")
+def get_admin_access(
+    path: Optional[str] = Query(default=None, description="검증할 /v1/admin 하위 경로"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """현재 로그인 사용자의 /v1/admin 관제탑 및 특정 하위 경로 접근 권한을 DB AppRegistry 기준으로 실시간 판별"""
+    return evaluate_admin_path_access(db, current_user, path=path)
 
 
 @router.get("/dashboard")
@@ -32,7 +259,6 @@ def get_dashboard_summary(
     [코어 통합 관제탑 대시보드 요약 정보]
     시스템 코어 엔진(자율신경계 태스크, 관제/감사로그, 세션/근무, 지시사항 인지율) 종합 지표
     """
-    migrate_boards_to_board(db)
     now = datetime.now()
     today = now.date()
     yesterday = now - timedelta(hours=24)

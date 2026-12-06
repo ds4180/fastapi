@@ -4,10 +4,10 @@ from sqlalchemy.orm import Session, joinedload
 
 from core.audit import safe_log_audit
 from core.deps import get_current_user_optional, require_app_permission
-from core.permission import ROOT_RANK, evaluate_permission, get_user_rank
+from core.permission import ROOT_RANK, can_access_app, evaluate_permission, get_user_rank
 from database import get_db
-from domain.system.app_service import migrate_boards_to_board
 from domain.v1.admin import admin_schema
+from domain.v1.admin.routers.dashboard_router import evaluate_admin_dashboard_access
 from models import AppRegistry, BoardConfig, Menu, Page, User
 
 router = APIRouter()
@@ -52,6 +52,14 @@ def _build_menu_lookup_cache(db: Session) -> dict:
     }
 
 
+def _sanitize_external_url(raw_url: Optional[str]) -> Optional[str]:
+    """메뉴 생성/수정 시에만 구버전 경로 및 '#/' 오염 접두사를 정규화합니다."""
+    if not raw_url:
+        return raw_url
+    cleaned = raw_url[1:] if raw_url.startswith("#/") and len(raw_url) > 2 else raw_url
+    return MIGRATED_PAGES_MAP.get(cleaned, cleaned)
+
+
 def resolve_menu_url(
     menu: Menu,
     db: Session,
@@ -59,21 +67,11 @@ def resolve_menu_url(
     resolved_slug: Optional[str] = None,
 ) -> str:
     """
-    [v3.0 헌법 표준 단일 원칙 주소 조립기]
+    [v3.0 헌법 표준 단일 원칙 주소 조립기 (순수 읽기 전용 — DB 쓰기 부작용 금지)]
     """
     # 1. 🔗 수동 입력 URL 및 폴더/구분선
     if menu.link_type == "URL":
-        raw_url = menu.external_url or "#"
-        # 🩹 부모 접합 버그로 오염된 '#/' 접두사 자동 자가치유
-        if raw_url.startswith("#/") and len(raw_url) > 2:
-            raw_url = raw_url[1:]
-            menu.external_url = raw_url
-            db.commit()
-        if raw_url in MIGRATED_PAGES_MAP:
-            menu.external_url = MIGRATED_PAGES_MAP[raw_url]
-            db.commit()
-            return menu.external_url
-        return raw_url
+        return _sanitize_external_url(menu.external_url) or "#"
 
     if menu.link_type in ["FOLDER", "DIVIDER"]:
         return "#"
@@ -199,11 +197,28 @@ def filter_menu_tree(
             )
         )
 
-        # 🚨 [앱 킬 스위치 연동]: 연결된 앱이 비활성화(is_active=False)된 경우 일반 사용자 메뉴 자동 숨김
+        # 🚨 [앱 킬 스위치 + 실제 앱 권한 동기화]:
+        # 연결된 앱이 비활성화되었거나(Kill-Switch), 관리자(SYSTEM) 메뉴가 AppRegistry 권한을 충족하지 못하면
+        # 클릭 후 튕기는 죽은 링크가 노출되지 않도록 메뉴 단계에서 자동 숨김
         if is_allowed and not bypass_auth and m.app_id and user_rank != ROOT_RANK:
             app_reg = lookup_cache["apps_by_id"].get(m.app_id)
-            if app_reg is not None and app_reg.is_active is False:
-                is_allowed = False
+            if app_reg is not None:
+                if app_reg.is_active is False:
+                    is_allowed = False
+                elif m.link_type == "SYSTEM" or str(m.app_instance_id) == "-1":
+                    if m.app_id == "dashboard":
+                        if "admin_access" not in lookup_cache:
+                            lookup_cache["admin_access"] = (
+                                evaluate_admin_dashboard_access(
+                                    db, current_user, all_apps=list(lookup_cache["apps_by_id"].values())
+                                )
+                                if current_user is not None
+                                else {"can_access_admin": False}
+                            )
+                        if not lookup_cache["admin_access"].get("can_access_admin"):
+                            is_allowed = False
+                    elif not can_access_app(current_user, app_reg, action="read"):
+                        is_allowed = False
         if is_allowed:
             resolved_slug = None if bypass_auth else get_instance_slug(m, db, lookup_cache)
             final_url = resolve_menu_url(m, db, lookup_cache=lookup_cache, resolved_slug=resolved_slug)
@@ -238,7 +253,6 @@ def get_public_menus(
     current_user: Optional[User] = Depends(get_current_user_optional),
 ):
     """일반 사용자용 공개 메뉴 조회 (4단계 그룹/랭킹 권한 필터링 및 지능형 URL 생성 포함)"""
-    migrate_boards_to_board(db)
     root_menus = (
         db.query(Menu)
         .options(joinedload(Menu.sub_menus).joinedload(Menu.sub_menus))
@@ -252,24 +266,7 @@ def get_public_menus(
 
 @router.get("/menu", response_model=List[admin_schema.MenuSchema])
 def get_all_menus(db: Session = Depends(get_db), admin: User = Depends(check_menu_admin_read)):
-    """관리자용 전체 메뉴 트리 (menu 거버넌스 연동)"""
-    migrate_boards_to_board(db)
-    legacy_menus = db.query(Menu).filter(Menu.link_type == "APP").all()
-    if legacy_menus:
-        for lm in legacy_menus:
-            lm.link_type = "INSTANCE"
-        db.commit()
-
-    broken_menus = (
-        db.query(Menu)
-        .filter((Menu.link_type == "SYSTEM") | (Menu.external_url.like("%/admin/admin_%")))
-        .all()
-    )
-    if broken_menus:
-        for bm in broken_menus:
-            bm.external_url = resolve_menu_url(bm, db)
-        db.commit()
-
+    """관리자용 전체 메뉴 트리 (순수 읽기 전용 — DB 쓰기 부작용 없음)"""
     root_menus = (
         db.query(Menu)
         .options(joinedload(Menu.sub_menus))
@@ -287,6 +284,8 @@ def create_menu(
     admin: User = Depends(check_menu_admin_write),
 ):
     data = menu_in.dict()
+    if data.get("external_url"):
+        data["external_url"] = _sanitize_external_url(data["external_url"])
     if data.get("link_type") == "APP":
         data["link_type"] = "INSTANCE"
     elif data.get("link_type") == "SYSTEM":
@@ -356,6 +355,8 @@ def update_menu(
         raise HTTPException(status_code=404)
 
     data = menu_in.dict(exclude_unset=True)
+    if data.get("external_url"):
+        data["external_url"] = _sanitize_external_url(data["external_url"])
     if data.get("link_type") == "APP":
         data["link_type"] = "INSTANCE"
     elif data.get("link_type") == "SYSTEM":

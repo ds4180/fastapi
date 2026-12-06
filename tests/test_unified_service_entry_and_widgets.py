@@ -265,3 +265,93 @@ def test_multi_emoji_reactions_and_reactors_list(db_session):
     assert page_res["total"] == 1
     assert page_res["reactors"][0]["user_id"] == u1.id
     assert page_res["reactors"][0]["reaction_type"] == "dislike"
+
+
+def test_l3_admin_dashboard_access_with_delegated_app(db_session):
+    from domain.v1.admin.routers.dashboard_router import (
+        evaluate_admin_dashboard_access,
+        evaluate_admin_path_access,
+    )
+    from domain.v1.admin.routers.menu_admin_router import filter_menu_tree
+    from models import Menu
+    from models.system import AppRegistry
+
+    l3_user = _create_user(db_session, "l3_mgr", rank=3)
+    l2_user = _create_user(db_session, "l2_staff", rank=2)
+
+    db_session.add_all([
+        AppRegistry(
+            app_id="dashboard",
+            name="매니져 페이지",
+            title="매니져 페이지",
+            app_type="SYSTEM",
+            frontend_route="/v1/admin",
+            min_read_rank=4,
+            min_write_rank=4,
+            allow_groups=[],
+            deny_groups=[],
+            is_active=True,
+        ),
+        AppRegistry(
+            app_id="alerts",
+            name="알림 관리",
+            title="알림 관리",
+            app_type="SYSTEM",
+            frontend_route="/v1/admin/alerts",
+            min_read_rank=3,
+            min_write_rank=3,
+            allow_groups=[],
+            deny_groups=[],
+            is_active=True,
+        ),
+        AppRegistry(
+            app_id="apps",
+            name="앱 설치 등록",
+            title="앱 설치 등록",
+            app_type="SYSTEM",
+            frontend_route="/v1/admin/apps",
+            min_read_rank=9,
+            min_write_rank=9,
+            allow_groups=[],
+            deny_groups=[],
+            is_active=True,
+        ),
+    ])
+    db_session.add_all([
+        Menu(title="관제탑", link_type="SYSTEM", app_id="dashboard", app_instance_id=-1, min_rank=0, order=1, is_visible=True),
+        Menu(title="알림관리", link_type="SYSTEM", app_id="alerts", app_instance_id=-1, min_rank=0, order=2, is_visible=True),
+        Menu(title="앱관리", link_type="SYSTEM", app_id="apps", app_instance_id=-1, min_rank=0, order=3, is_visible=True),
+    ])
+    db_session.commit()
+
+    # 1) L3는 위임 앱(alerts) 보유로 /v1/admin 및 /v1/admin/alerts 허용
+    res_l3 = evaluate_admin_dashboard_access(db_session, l3_user)
+    assert res_l3["can_access_admin"] is True
+    assert res_l3["reason"] == "delegated_app"
+    assert "alerts" in res_l3["accessible_apps"]
+
+    p_alerts = evaluate_admin_path_access(db_session, l3_user, "/v1/admin/alerts")
+    assert p_alerts["can_access_path"] is True
+    assert p_alerts["target_app_id"] == "alerts"
+
+    # 2) 하위 경로(/v1/admin/apps/board/instances)도 최장 접두사 매칭으로 apps 권한(Lv.9) 차단
+    p_apps_sub = evaluate_admin_path_access(db_session, l3_user, "/v1/admin/apps/board/instances")
+    assert p_apps_sub["can_access_path"] is False
+    assert p_apps_sub["target_app_id"] == "apps"
+    assert p_apps_sub["path_reason"] == "insufficient"
+
+    # 3) L2는 위임 앱 없음 -> /v1/admin 차단
+    res_l2 = evaluate_admin_dashboard_access(db_session, l2_user)
+    assert res_l2["can_access_admin"] is False
+    assert res_l2["reason"] == "insufficient"
+
+    # 4) 메뉴 필터도 AppRegistry 권한과 동기화: L3에게 Menu.min_rank=0이어도 apps 메뉴는 숨김
+    root_menus = db_session.query(Menu).filter(Menu.parent_id == None).all()
+    l3_menus = filter_menu_tree(root_menus, l3_user, db_session, bypass_auth=False)
+    l3_app_ids = {m["app_id"] for m in l3_menus}
+    assert "dashboard" in l3_app_ids
+    assert "alerts" in l3_app_ids
+    assert "apps" not in l3_app_ids
+
+    l2_menus = filter_menu_tree(root_menus, l2_user, db_session, bypass_auth=False)
+    assert l2_menus == []
