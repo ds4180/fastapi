@@ -24,35 +24,41 @@ def _get_active_post_or_404(db: Session, post_id: int) -> Post:
 
 def _build_reaction_summary(db: Session, post_id: int, user_id: Optional[int]) -> dict:
     rows = (
-        db.query(PostServiceEntry.value_str, func.count(PostServiceEntry.user_id))
+        db.query(PostServiceEntry, User)
+        .join(User, PostServiceEntry.user_id == User.id)
         .filter(
-            PostServiceEntry.post_id == post_id,
+            PostServiceEntry.host_type == "post",
+            PostServiceEntry.host_key == str(post_id),
             PostServiceEntry.service_id == SERVICE_ID,
             PostServiceEntry.value_str.isnot(None),
         )
-        .group_by(PostServiceEntry.value_str)
+        .order_by(PostServiceEntry.updated_at.desc())
         .all()
     )
-    counts: Dict[str, int] = {str(rtype): int(cnt) for rtype, cnt in rows}
+    counts: Dict[str, int] = {}
     my_reaction: Optional[str] = None
-    if user_id is not None:
-        mine = (
-            db.query(PostServiceEntry)
-            .filter(
-                PostServiceEntry.post_id == post_id,
-                PostServiceEntry.service_id == SERVICE_ID,
-                PostServiceEntry.user_id == user_id,
-            )
-            .first()
+    reactors = []
+    for entry, u in rows:
+        rtype = str(entry.value_str or "").strip().lower()
+        if not rtype:
+            continue
+        counts[rtype] = counts.get(rtype, 0) + 1
+        if user_id is not None and entry.user_id == user_id:
+            my_reaction = rtype
+        reactors.append(
+            {
+                "user_id": u.id,
+                "display_name": u.real_name or u.username,
+                "reaction_type": rtype,
+            }
         )
-        if mine:
-            my_reaction = mine.value_str
 
     return {
         "post_id": post_id,
         "counts": counts,
         "my_reaction": my_reaction,
         "total": sum(counts.values()),
+        "reactors": reactors,
     }
 
 

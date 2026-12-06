@@ -421,14 +421,23 @@ class ReactionHandler(BaseServiceHandler):
 
     def build_summary(self, db, host_type, host_key, entries, my_entry, current_user, host_obj=None) -> Dict[str, Any]:
         counts: Dict[str, int] = {}
+        reactors = []
         for e in entries:
             v = str(e.get("value_str") or "").strip().lower()
             if v:
                 counts[v] = counts.get(v, 0) + 1
+                reactors.append(
+                    {
+                        "user_id": e.get("user_id"),
+                        "display_name": e.get("display_name") or "회원",
+                        "reaction_type": v,
+                    }
+                )
         return {
             "counts": counts,
             "my_reaction": my_entry["value_str"] if my_entry else None,
             "total": sum(counts.values()),
+            "reactors": reactors,
         }
 
 

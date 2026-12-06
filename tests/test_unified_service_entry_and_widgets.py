@@ -201,3 +201,67 @@ def test_widget_default_props_do_not_collide_keys(db_session):
     by_id = {w["widget_id"]: w for w in policies}
     for wid in ("read-confirm", "biometric-confirm", "approval", "reaction", "attendance", "vote", "rating", "bookmark", "subscribe", "share", "report"):
         assert "key" not in by_id[wid]["default_props"], f"{wid} should not hardcode default key"
+
+
+def test_multi_emoji_reactions_and_reactors_list(db_session):
+    u1 = _create_user(db_session, "emoji_u1", rank=2)
+    u2 = _create_user(db_session, "emoji_u2", rank=2)
+
+    board = BoardConfig(
+        slug="emoji-test",
+        name="표정 테스트",
+        min_read_rank=1,
+        min_write_rank=1,
+        allow_groups=[],
+        deny_groups=[],
+    )
+    db_session.add(board)
+    db_session.flush()
+
+    post = Post(
+        board_id=board.id,
+        board_seq=1,
+        user_id=u1.id,
+        title="표정짓기 테스트 글",
+        content="<p>본문</p>",
+        content_json={},
+    )
+    db_session.add(post)
+    db_session.commit()
+
+    # 게시판: u1 -> ok, u2 -> sad -> angry 변경 -> 토글 해제
+    res1 = reaction_service.toggle_reaction(db_session, post.id, "ok", u1)
+    assert res1["my_reaction"] == "ok"
+    assert res1["counts"]["ok"] == 1
+    assert res1["total"] == 1
+    assert len(res1["reactors"]) == 1
+    assert res1["reactors"][0]["reaction_type"] == "ok"
+
+    res2 = reaction_service.toggle_reaction(db_session, post.id, "sad", u2)
+    assert res2["counts"] == {"ok": 1, "sad": 1}
+    assert res2["total"] == 2
+    assert len(res2["reactors"]) == 2
+
+    res3 = reaction_service.toggle_reaction(db_session, post.id, "angry", u2)
+    assert res3["my_reaction"] == "angry"
+    assert res3["counts"] == {"ok": 1, "angry": 1}
+
+    res4 = reaction_service.toggle_reaction(db_session, post.id, "angry", u2)
+    assert res4["my_reaction"] is None
+    assert res4["counts"] == {"ok": 1}
+    assert res4["total"] == 1
+
+    # 페이지 위젯: dislike 및 reactors 반환 검증
+    page_res = page_service.upsert_page_widget_entry(
+        db=db_session,
+        service_id="reaction",
+        entry_key="page_emoji_1",
+        current_user=u1,
+        value_str="dislike",
+        title="표정 위젯 테스트",
+    )
+    assert page_res["my_reaction"] == "dislike"
+    assert page_res["counts"]["dislike"] == 1
+    assert page_res["total"] == 1
+    assert page_res["reactors"][0]["user_id"] == u1.id
+    assert page_res["reactors"][0]["reaction_type"] == "dislike"
