@@ -21,8 +21,27 @@ class PageBase(BaseModel):
             raise ValueError('슬러그는 비어둘 수 없습니다.')
         return v
 
+    @field_validator('expired_at', mode='before')
+    @classmethod
+    def empty_expired_to_none(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return v
+
+    @field_validator('published_at', mode='before')
+    @classmethod
+    def empty_published_to_default(cls, v):
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return v
+
 class PageCreate(PageBase):
-    pass
+    published_at: Optional[datetime] = None
+
+    @field_validator('published_at', mode='after')
+    @classmethod
+    def default_published_now(cls, v):
+        return v or datetime.now()
 
 class PageUpdate(PageBase):
     id: int
