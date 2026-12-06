@@ -65,6 +65,9 @@ def _load_board_app_data(
                 )
                 db.commit()
                 db.refresh(post)
+            if current_user:
+                from domain.v1.read_receipt import read_receipt_service
+                read_receipt_service.ensure_post_read_recorded(db, post.id, current_user.id)
             setattr(post, "user_name", board_crud.mask_post_author_name(post, current_user, board))
             adj = board_crud.get_adjacent_posts(db, post, current_user)
             setattr(post, "prev_post", adj["prev_post"])
