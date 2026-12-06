@@ -16,7 +16,7 @@ from models.board import BoardConfig, Post
 from models.audit import AuditLog
 from models.dayoff import DayOff
 from models.miniapp import MiniappItem
-from domain.v1.admin.admin_router import get_dashboard_summary
+from domain.v1.admin.routers.dashboard_router import get_dashboard_summary
 
 
 @pytest.fixture
