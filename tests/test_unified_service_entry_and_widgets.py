@@ -1,0 +1,203 @@
+"""
+통합 원장(post_service_entry) · 페이지 위젯 보안 · Split-Brain 해소 회귀 테스트
+"""
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from domain.page import page_service
+from domain.system import widget_policy_service
+from domain.v1.board import board_crud
+from domain.v1.reaction import reaction_service
+from domain.v1.read_receipt import read_receipt_service
+from domain.v1.service_entry import service_entry_service
+from models import AuditLog, Base, BoardConfig, Page, Post, PostServiceEntry, User, UserProfile
+
+
+@pytest.fixture()
+def db_session():
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    SessionLocal = sessionmaker(bind=engine)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def _create_user(db, username: str, rank: int = 1, is_active: bool = True) -> User:
+    user = User(
+        username=username,
+        password="hashed-password",
+        email=f"{username}@example.com",
+        real_name=username,
+    )
+    db.add(user)
+    db.flush()
+    profile = UserProfile(
+        user_id=user.id,
+        rank_level=rank,
+        is_active=is_active,
+        secondary_groups=[],
+    )
+    db.add(profile)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def test_page_widgets_persist_in_service_entry_and_only_critical_events_audit(db_session):
+    user = _create_user(db_session, "member1", rank=2)
+    admin = _create_user(db_session, "approver1", rank=4)
+
+    # 1) 일반 토글(bookmark, reaction)은 post_service_entry(host_type='page')에 저장되고 AuditLog 스팸 금지
+    bm_res = page_service.upsert_page_widget_entry(
+        db=db_session,
+        service_id="bookmark",
+        entry_key="page_test_bm",
+        current_user=user,
+        value_str="BOOKMARKED",
+        title="테스트 북마크",
+    )
+    assert bm_res["bookmarked"] is True
+    assert bm_res["total_count"] == 1
+
+    stored = (
+        db_session.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "page",
+            PostServiceEntry.host_key == "page_test_bm",
+            PostServiceEntry.service_id == "bookmark",
+            PostServiceEntry.user_id == user.id,
+        )
+        .first()
+    )
+    assert stored is not None
+
+    bm_audits = db_session.query(AuditLog).filter(AuditLog.resource_id == "page_test_bm").count()
+    assert bm_audits == 0
+
+    # 2) 결재(approval)는 서버측 최소 등급(Lv.4) 강제: rank=2 차단, rank=4 허용 + AuditLog 기록
+    with pytest.raises(HTTPException) as exc:
+        page_service.submit_page_approval(
+            db=db_session,
+            approval_key="doc_approval_1",
+            status_value="APPROVED",
+            comment="셀프 승인 시도",
+            title="결재 테스트",
+            current_user=user,
+        )
+    assert exc.value.status_code == 403
+
+    app_res = page_service.submit_page_approval(
+        db=db_session,
+        approval_key="doc_approval_1",
+        status_value="APPROVED",
+        comment="정식 승인",
+        title="결재 테스트",
+        current_user=admin,
+    )
+    assert app_res["latest_status"] == "APPROVED"
+    assert app_res["counts"]["APPROVED"] == 1
+    assert db_session.query(AuditLog).filter(AuditLog.action == "PAGE_APPROVAL").count() == 1
+
+
+def test_page_widget_enforces_page_slug_access_control(db_session):
+    low_user = _create_user(db_session, "staff1", rank=1)
+    exec_user = _create_user(db_session, "exec1", rank=7)
+
+    secret_page = Page(
+        slug="exec-only-report",
+        title="임원 전용 보고서",
+        content="<p>기밀</p>",
+        content_json={},
+        status="PUBLISHED",
+        is_active=True,
+        min_rank=7,
+        allow_groups=[],
+        deny_groups=[],
+    )
+    db_session.add(secret_page)
+    db_session.commit()
+
+    with pytest.raises(HTTPException) as exc:
+        page_service.get_page_widget_entry(
+            db=db_session,
+            service_id="vote",
+            entry_key="secret_vote",
+            current_user=low_user,
+            page_slug="exec-only-report",
+        )
+    assert exc.value.status_code == 403
+
+    res = page_service.upsert_page_widget_entry(
+        db=db_session,
+        service_id="vote",
+        entry_key="secret_vote",
+        current_user=exec_user,
+        value_str="찬성",
+        payload={"choices": ["찬성"]},
+        page_slug="exec-only-report",
+    )
+    assert res["counts"]["찬성"] == 1
+
+
+def test_board_list_like_and_read_use_unified_service_entry_and_filter_inactive_users(db_session):
+    author = _create_user(db_session, "author1", rank=2, is_active=True)
+    reader = _create_user(db_session, "reader1", rank=2, is_active=True)
+    _create_user(db_session, "inactive1", rank=2, is_active=False)
+    _create_user(db_session, "guest0", rank=0, is_active=True)
+
+    board = BoardConfig(
+        slug="notice-test",
+        name="공지 테스트",
+        min_read_rank=1,
+        min_write_rank=1,
+        allow_groups=[],
+        deny_groups=[],
+    )
+    db_session.add(board)
+    db_session.flush()
+
+    post = Post(
+        board_id=board.id,
+        board_seq=1,
+        user_id=author.id,
+        title="통합 원장 테스트 글",
+        content="<p>내용</p>",
+        content_json={},
+    )
+    db_session.add(post)
+    db_session.commit()
+
+    reaction_service.toggle_reaction(db_session, post.id, "like", reader)
+    read_receipt_service.ensure_post_read_recorded(db_session, post.id, reader.id)
+
+    total, items = board_crud.get_post_list(db_session, board.id, user=reader)
+    assert total == 1
+    assert items[0]["like_count"] == 1
+    assert items[0]["is_read"] is True
+
+    # 미열람자 모수에서 비활성(is_active=False) 및 미승인(rank=0) 계정은 제외되어야 함
+    receipt = read_receipt_service.get_read_receipt_summary(db_session, post.id, reader)
+    unread_names = {u["username"] for u in receipt["unread_users"]}
+    assert "author1" in unread_names
+    assert "inactive1" not in unread_names
+    assert "guest0" not in unread_names
+
+    # 서명 서비스 역시 동일한 활성 모수 기준 적용
+    sig = service_entry_service.get_service_entry_summary(db_session, "signature", post.id, reader)
+    unsigned_names = {u["username"] for u in sig["unsigned_users"]}
+    assert "inactive1" not in unsigned_names
+    assert "guest0" not in unsigned_names
+
+
+def test_widget_default_props_do_not_collide_keys(db_session):
+    policies = widget_policy_service.get_widget_policies(db_session)
+    by_id = {w["widget_id"]: w for w in policies}
+    for wid in ("read-confirm", "biometric-confirm", "approval", "reaction", "attendance", "vote", "rating", "bookmark", "subscribe", "share", "report"):
+        assert "key" not in by_id[wid]["default_props"], f"{wid} should not hardcode default key"

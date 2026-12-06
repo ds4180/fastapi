@@ -1,7 +1,7 @@
 from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, func, cast, String, text
-from models import AppRegistry, Post, BoardConfig, User, PostRead, Comment, PostReaction, MediaAsset
+from models import AppRegistry, Post, BoardConfig, User, Comment, MediaAsset, PostServiceEntry
 from domain.v1.board.board_schema import PostCreate, PostUpdate
 from core.permission import get_user_rank
 from typing import Any, Dict, List, Optional
@@ -273,6 +273,36 @@ def get_post_list(
     total = len(visible_posts)
     posts = visible_posts[skip : skip + limit]
 
+    post_ids = [p.id for p in posts]
+    like_count_map: Dict[int, int] = {}
+    read_post_ids: set[int] = set()
+
+    if post_ids:
+        # 통합 원장(post_service_entry) 단일 배치 집계로 Split-Brain 및 N+1 쿼리 해소
+        like_rows = (
+            db.query(PostServiceEntry.post_id, func.count(PostServiceEntry.id))
+            .filter(
+                PostServiceEntry.post_id.in_(post_ids),
+                PostServiceEntry.service_id == "reaction",
+                PostServiceEntry.value_str == "like",
+            )
+            .group_by(PostServiceEntry.post_id)
+            .all()
+        )
+        like_count_map = {int(pid): int(cnt) for pid, cnt in like_rows if pid is not None}
+
+        if user:
+            read_rows = (
+                db.query(PostServiceEntry.post_id)
+                .filter(
+                    PostServiceEntry.post_id.in_(post_ids),
+                    PostServiceEntry.service_id == "read_receipt",
+                    PostServiceEntry.user_id == user.id,
+                )
+                .all()
+            )
+            read_post_ids = {int(pid) for (pid,) in read_rows if pid is not None}
+
     result_posts = []
     for post in posts:
         post_data = {
@@ -286,17 +316,10 @@ def get_post_list(
             "view_count": post.view_count,
             "create_date": post.create_date,
             "user_name": mask_post_author_name(post, user, board, db=db, admin_rank=admin_rank),
-            "is_read": False,
-            "like_count": len(post.reactions),
+            "is_read": post.id in read_post_ids,
+            "like_count": like_count_map.get(post.id, 0),
             "comment_count": len(post.comments)
         }
-
-        if user:
-            is_read = db.query(PostRead).filter(
-                PostRead.post_id == post.id,
-                PostRead.user_id == user.id
-            ).first()
-            post_data["is_read"] = True if is_read else False
 
         result_posts.append(post_data)
 

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from models import Post, PostServiceEntry, User
 from domain.v1.admin.service_service import enforce_post_service_permission
+from domain.v1.service_entry.service_entry_config import get_eligible_target_users
 
 SERVICE_ID = "read_receipt"
 
@@ -22,12 +23,13 @@ def _get_active_post_or_404(db: Session, post_id: int) -> Post:
     return post
 
 
-def _build_read_summary(db: Session, post_id: int, user_id: Optional[int]) -> dict:
+def _build_read_summary(db: Session, post_id: int, user_id: Optional[int], board: Optional[object] = None) -> dict:
     reads = (
         db.query(PostServiceEntry, User)
         .join(User, PostServiceEntry.user_id == User.id)
         .filter(
-            PostServiceEntry.post_id == post_id,
+            PostServiceEntry.host_type == "post",
+            PostServiceEntry.host_key == str(post_id),
             PostServiceEntry.service_id == SERVICE_ID,
         )
         .order_by(PostServiceEntry.created_at.asc())
@@ -50,18 +52,7 @@ def _build_read_summary(db: Session, post_id: int, user_id: Optional[int]) -> di
             }
         )
 
-    unread_users_q = db.query(User)
-    if read_user_ids:
-        unread_users_q = unread_users_q.filter(~User.id.in_(read_user_ids))
-    unread_users = [
-        {
-            "user_id": u.id,
-            "username": u.username,
-            "real_name": u.real_name,
-            "display_name": u.real_name or u.username,
-        }
-        for u in unread_users_q.order_by(User.id.asc()).all()
-    ]
+    unread_users = get_eligible_target_users(db, read_user_ids, host_obj=board, host_type="post")
 
     my_read = next((x for x in readers if x["user_id"] == user_id), None) if user_id is not None else None
 
@@ -78,7 +69,51 @@ def _build_read_summary(db: Session, post_id: int, user_id: Optional[int]) -> di
 def get_read_receipt_summary(db: Session, post_id: int, current_user: Optional[User]) -> dict:
     post = _get_active_post_or_404(db, post_id)
     enforce_post_service_permission(db, post, current_user, SERVICE_ID, action="read")
-    return _build_read_summary(db, post_id, current_user.id if current_user else None)
+    return _build_read_summary(db, post_id, current_user.id if current_user else None, board=getattr(post, "board", None))
+
+
+def ensure_post_read_recorded(db: Session, post_id: int, user_id: int) -> None:
+    """게시글 상세 조회 시 통합 원장(post_service_entry)에 최초 읽음 기록을 중복 방어하며 저장합니다."""
+    from sqlalchemy.exc import IntegrityError
+
+    host_key = str(post_id)
+    existing = (
+        db.query(PostServiceEntry.id)
+        .filter(
+            PostServiceEntry.host_type == "post",
+            PostServiceEntry.host_key == host_key,
+            PostServiceEntry.service_id == SERVICE_ID,
+            PostServiceEntry.user_id == user_id,
+        )
+        .first()
+    )
+    if existing:
+        return
+
+    now = datetime.now()
+    now_iso = now.isoformat(timespec="seconds")
+    try:
+        db.add(
+            PostServiceEntry(
+                host_type="post",
+                host_key=host_key,
+                post_id=post_id,
+                service_id=SERVICE_ID,
+                user_id=user_id,
+                value_str="READ",
+                value_num=1,
+                payload_json={
+                    "first_read_at": now_iso,
+                    "last_read_at": now_iso,
+                    "device_category": None,
+                },
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
 
 
 def mark_post_read(
@@ -92,10 +127,12 @@ def mark_post_read(
 
     now = datetime.now()
     now_iso = now.isoformat(timespec="seconds")
+    host_key = str(post_id)
     existing = (
         db.query(PostServiceEntry)
         .filter(
-            PostServiceEntry.post_id == post_id,
+            PostServiceEntry.host_type == "post",
+            PostServiceEntry.host_key == host_key,
             PostServiceEntry.service_id == SERVICE_ID,
             PostServiceEntry.user_id == current_user.id,
         )
@@ -115,6 +152,8 @@ def mark_post_read(
     else:
         db.add(
             PostServiceEntry(
+                host_type="post",
+                host_key=host_key,
                 post_id=post_id,
                 service_id=SERVICE_ID,
                 user_id=current_user.id,
@@ -131,4 +170,4 @@ def mark_post_read(
         )
 
     db.commit()
-    return _build_read_summary(db, post_id, current_user.id)
+    return _build_read_summary(db, post_id, current_user.id, board=getattr(post, "board", None))

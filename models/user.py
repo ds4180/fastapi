@@ -55,7 +55,6 @@ class User(Base):
     profile = relationship("UserProfile", back_populates="user", uselist=False, cascade="all, delete-orphan")
     posts = relationship("Post", back_populates="user")
     comments = relationship("Comment", back_populates="user")
-    read_histories = relationship("PostRead", back_populates="user")
 
     def rank(self) -> int:
         """

@@ -4,8 +4,8 @@
 ============================================================================
 
 💡 이 파일의 역할:
-게시판 설정(BoardConfig), 게시글(Post), 댓글(Comment), 반응/좋아요(PostReaction),
-태그(Tag), 열람 기록(PostRead) 및 다대다 조인 테이블(post_tag)을 정의합니다.
+게시판 설정(BoardConfig), 게시글(Post), 댓글(Comment), 태그(Tag),
+게시글·페이지 통합 서비스 원장(PostServiceEntry) 및 다대다 조인 테이블(post_tag)을 정의합니다.
 """
 
 from datetime import datetime
@@ -81,20 +81,6 @@ class Post(Base):
     board = relationship("BoardConfig", back_populates="posts")
     comments = relationship("Comment", back_populates="post", cascade="all, delete-orphan")
     tags = relationship("Tag", secondary=post_tag, backref="posts")
-    read_histories = relationship("PostRead", back_populates="post", cascade="all, delete-orphan")
-    reactions = relationship("PostReaction", back_populates="post", cascade="all, delete-orphan")
-
-
-class PostReaction(Base):
-    """게시글 추천/비추천 반응 모델"""
-    __tablename__ = "post_reaction"
-
-    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
-    post_id = Column(Integer, ForeignKey("post.id"), primary_key=True)
-    reaction_type = Column(String, nullable=False) # 'like', 'dislike', 'soso'
-
-    post = relationship("Post", back_populates="reactions")
-    user = relationship("User", backref="post_reactions")
 
 
 class Tag(Base):
@@ -126,32 +112,19 @@ class Comment(Base):
     sub_comments = relationship("Comment", backref=backref("parent", remote_side=[id]), cascade="all, delete-orphan")
 
 
-class PostRead(Base):
-    """게시글 열람 이력 및 조회수 중복 방지 모델"""
-    __tablename__ = "post_read"
-
-    id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    post_id = Column(Integer, ForeignKey("post.id"), nullable=False)
-    first_read_at = Column(DateTime, default=datetime.now)
-    last_read_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
-    read_count = Column(Integer, default=1)
-    device_category = Column(String, nullable=True)
-
-    user = relationship("User", back_populates="read_histories")
-    post = relationship("Post", back_populates="read_histories")
-
-    __table_args__ = (UniqueConstraint('user_id', 'post_id', name='uq_user_post_read'),)
-
-
 class PostServiceEntry(Base):
-    """게시글 연동 서비스 앱 공용 통합 원장 테이블
-    (reaction, read_receipt, signature, attendance, vote, approval, rating, checklist, bookmark, subscribe, share, report)
+    """게시글·페이지 위젯 공용 통합 원장 테이블
+    (reaction, read_receipt, signature, confirm, attendance, vote, approval, rating, checklist, bookmark, subscribe, share, report)
+    - host_type='post': post_id 연결, host_key=str(post_id)
+    - host_type='page': post_id=NULL, host_key=entry_key, page_slug=소속 페이지 슬러그(선택)
     """
     __tablename__ = "post_service_entry"
 
     id = Column(Integer, primary_key=True, index=True)
-    post_id = Column(Integer, ForeignKey("post.id", ondelete="CASCADE"), nullable=False, index=True)
+    host_type = Column(String(20), nullable=False, default="post", server_default="post", index=True)
+    host_key = Column(String(160), nullable=False, default="", server_default="", index=True)
+    page_slug = Column(String(160), nullable=True, index=True)
+    post_id = Column(Integer, ForeignKey("post.id", ondelete="CASCADE"), nullable=True, index=True)
     service_id = Column(String(40), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     value_str = Column(String(120), nullable=True)
@@ -164,6 +137,11 @@ class PostServiceEntry(Base):
     user = relationship("User", backref="post_service_entries")
 
     __table_args__ = (
-        UniqueConstraint("post_id", "service_id", "user_id", name="uq_post_service_user"),
+        UniqueConstraint("host_type", "host_key", "service_id", "user_id", name="uq_service_entry_host_user"),
         Index("ix_post_service_lookup", "post_id", "service_id"),
+        Index("ix_service_entry_host_lookup", "host_type", "host_key", "service_id"),
     )
+
+
+# 호스트 중립 범용 원장 별칭
+ServiceEntry = PostServiceEntry

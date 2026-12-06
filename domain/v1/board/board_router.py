@@ -94,20 +94,10 @@ def get_post_detail(
         db.commit()
         db.refresh(post)
     
-    # 4. 읽음 처리 (로그인 유저인 경우 - 동시 요청 중복 INSERT 방어)
+    # 4. 읽음 처리 (통합 원장 post_service_entry 단일화 - 동시 요청 중복 INSERT 방어)
     if current_user:
-        from sqlalchemy.exc import IntegrityError
-        from models import PostRead
-        read_history = db.query(PostRead).filter(
-            PostRead.post_id == post.id, 
-            PostRead.user_id == current_user.id
-        ).first()
-        if not read_history:
-            try:
-                db.add(PostRead(post_id=post.id, user_id=current_user.id))
-                db.commit()
-            except IntegrityError:
-                db.rollback()
+        from domain.v1.read_receipt import read_receipt_service
+        read_receipt_service.ensure_post_read_recorded(db, post.id, current_user.id)
 
     setattr(post, "user_name", board_crud.mask_post_author_name(post, current_user, post.board, db=db))
 

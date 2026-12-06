@@ -66,20 +66,32 @@ def resolve_service_apps(
     if not service_app_ids:
         return []
 
-    resolved_list = []
+    normalized_entries: List[tuple[int, Dict[str, Any]]] = []
+    app_id_set = set()
     for idx, raw_entry in enumerate(service_app_ids):
         app_id, layout = _normalize_service_entry(raw_entry, fallback_row=idx)
-        if app_id is None:
-            continue
+        if app_id is not None:
+            normalized_entries.append((app_id, layout))
+            app_id_set.add(app_id)
 
-        app = db.query(ServiceApp).filter(ServiceApp.id == app_id).first()
-        if not app or not app.is_active:
-            continue
+    if not app_id_set:
+        return []
 
-        engine = db.query(ServiceEngine).filter(ServiceEngine.id == app.engine_id).first()
-        if not engine:
-            continue
+    # N+1 쿼리 제거: ServiceApp + ServiceEngine 일괄 배치 조회 (1회 JOIN)
+    rows = (
+        db.query(ServiceApp, ServiceEngine)
+        .join(ServiceEngine, ServiceApp.engine_id == ServiceEngine.id)
+        .filter(ServiceApp.id.in_(app_id_set), ServiceApp.is_active == True)
+        .all()
+    )
+    app_engine_map = {app.id: (app, engine) for app, engine in rows}
 
+    resolved_list = []
+    for app_id, layout in normalized_entries:
+        pair = app_engine_map.get(app_id)
+        if not pair:
+            continue
+        app, engine = pair
         resolved_list.append({
             "app_id": app.id,
             "service_id": engine.registry_id,
@@ -159,3 +171,15 @@ def enforce_post_service_permission(
     status_code = 401 if user is None else 403
     detail = denied.get("message") or ("로그인이 필요합니다." if user is None else "사용 권한이 없습니다.")
     raise HTTPException(status_code=status_code, detail=detail)
+
+
+def get_post_service_config(db: Session, post: Any, service_id: str) -> Dict[str, Any]:
+    """게시글 소속 게시판에 바인딩된 특정 서비스앱의 서버측 config JSON을 반환합니다."""
+    board = getattr(post, "board", None)
+    if not board:
+        return {}
+    bindings = resolve_board_services(db, board, user=None)
+    for b in bindings:
+        if b.get("service_id") == service_id and isinstance(b.get("config"), dict):
+            return dict(b["config"])
+    return {}

@@ -35,11 +35,10 @@ from models.system import (
 from models.board import (
     BoardConfig,
     Post,
-    PostReaction,
     Tag,
     Comment,
-    PostRead,
     PostServiceEntry,
+    ServiceEntry,
     post_tag,
 )
 
@@ -101,11 +100,10 @@ __all__ = [
     # Board
     "BoardConfig",
     "Post",
-    "PostReaction",
     "Tag",
     "Comment",
-    "PostRead",
     "PostServiceEntry",
+    "ServiceEntry",
     "post_tag",
     # Dispatch
     "RouteMaster",

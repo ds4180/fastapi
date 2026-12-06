@@ -70,7 +70,8 @@ def toggle_reaction(db: Session, post_id: int, reaction_type: str, current_user:
     existing = (
         db.query(PostServiceEntry)
         .filter(
-            PostServiceEntry.post_id == post_id,
+            PostServiceEntry.host_type == "post",
+            PostServiceEntry.host_key == str(post_id),
             PostServiceEntry.service_id == SERVICE_ID,
             PostServiceEntry.user_id == current_user.id,
         )
@@ -85,6 +86,8 @@ def toggle_reaction(db: Session, post_id: int, reaction_type: str, current_user:
     else:
         db.add(
             PostServiceEntry(
+                host_type="post",
+                host_key=str(post_id),
                 post_id=post_id,
                 service_id=SERVICE_ID,
                 user_id=current_user.id,
