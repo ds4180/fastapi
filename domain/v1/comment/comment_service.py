@@ -71,6 +71,10 @@ def create_post_comment(
     enforce_post_service_permission(db, post, current_user, "comment", action="write")
     _ensure_post_viewable(db, post, current_user)
 
+    post_extra = post.extra_data if isinstance(post.extra_data, dict) else {}
+    if post_extra.get("allow_comment") is False:
+        raise HTTPException(status_code=403, detail="이 게시글은 댓글 작성이 허용되지 않습니다.")
+
     created = comment_crud.create_comment(
         db, post_id=post_id, user_id=current_user.id, comment_in=comment_in
     )
