@@ -325,20 +325,29 @@ def get_post_list(
 
     return total, result_posts
 
-def create_post(db: Session, board_id: int, user_id: int, post_in: PostCreate):
-    """새 게시물 생성 (게시판별 독립 문서번호 채번 + MediaAsset 연동 포함)"""
+def _allocate_next_board_seq(db: Session, board_id: int) -> int:
+    """게시판별 독립 문서번호 원자적 채번 (next_seq가 실제 MAX(board_seq)보다 뒤처진 경우 자가 치유)"""
     seq_row = db.execute(
         text(
-            "UPDATE board_config SET next_seq = next_seq + 1 "
-            "WHERE id = :board_id RETURNING next_seq - 1"
+            "UPDATE board_config "
+            "SET next_seq = GREATEST("
+            "    COALESCE(next_seq, 1), "
+            "    COALESCE((SELECT MAX(board_seq) FROM post WHERE board_id = :board_id), 0) + 1"
+            ") + 1 "
+            "WHERE id = :board_id "
+            "RETURNING next_seq - 1"
         ),
         {"board_id": board_id},
     ).first()
     if seq_row and seq_row[0] is not None:
-        board_seq = int(seq_row[0])
-    else:
-        max_seq = db.query(func.coalesce(func.max(Post.board_seq), 0)).filter(Post.board_id == board_id).scalar()
-        board_seq = int(max_seq or 0) + 1
+        return int(seq_row[0])
+    max_seq = db.query(func.coalesce(func.max(Post.board_seq), 0)).filter(Post.board_id == board_id).scalar()
+    return int(max_seq or 0) + 1
+
+
+def create_post(db: Session, board_id: int, user_id: int, post_in: PostCreate):
+    """새 게시물 생성 (게시판별 독립 문서번호 채번 + MediaAsset 연동 포함)"""
+    board_seq = _allocate_next_board_seq(db, board_id)
 
     db_post = Post(
         board_id=board_id,
@@ -472,3 +481,170 @@ def delete_post(db: Session, db_post: Post):
 
     db.commit()
     return True
+
+
+def get_adjacent_posts(
+    db: Session,
+    post: Post,
+    current_user: Optional[User],
+) -> Dict[str, Optional[Dict[str, Any]]]:
+    """현재 게시물 기준 이전글(더 오래된 글) / 다음글(더 최신 글) 조회 (열람 권한 필터 반영)"""
+    board = post.board
+    base_q = (
+        db.query(Post)
+        .filter(
+            Post.board_id == post.board_id,
+            Post.is_deleted == False,
+            func.lower(Post.status) == "published",
+        )
+    )
+    prev_candidates = (
+        base_q.filter(Post.id < post.id)
+        .order_by(Post.id.desc())
+        .limit(15)
+        .all()
+    )
+    next_candidates = (
+        base_q.filter(Post.id > post.id)
+        .order_by(Post.id.asc())
+        .limit(15)
+        .all()
+    )
+
+    prev_post = None
+    for cand in prev_candidates:
+        if can_view_post(cand, current_user, board, db=db):
+            prev_post = {"id": cand.id, "title": cand.title}
+            break
+
+    next_post = None
+    for cand in next_candidates:
+        if can_view_post(cand, current_user, board, db=db):
+            next_post = {"id": cand.id, "title": cand.title}
+            break
+
+    return {"prev_post": prev_post, "next_post": next_post}
+
+
+def bulk_operate_posts(
+    db: Session,
+    board: BoardConfig,
+    post_ids: List[int],
+    action: str,
+    target_board_slug: Optional[str] = None,
+) -> Dict[str, Any]:
+    """게시판 관리자 일괄 작업 (delete / pin / unpin / move)"""
+    clean_ids = [int(pid) for pid in post_ids if isinstance(pid, int) or str(pid).isdigit()]
+    if not clean_ids:
+        return {"affected": 0, "action": action}
+
+    posts = (
+        db.query(Post)
+        .filter(
+            Post.board_id == board.id,
+            Post.id.in_(clean_ids),
+            Post.is_deleted == False,
+        )
+        .all()
+    )
+    if not posts:
+        return {"affected": 0, "action": action}
+
+    if action == "delete":
+        for p in posts:
+            delete_post(db, p)
+        return {"affected": len(posts), "action": "delete"}
+
+    if action == "pin":
+        for p in posts:
+            extra = dict(p.extra_data or {})
+            extra["is_pinned"] = True
+            p.extra_data = extra
+        db.commit()
+        return {"affected": len(posts), "action": "pin"}
+
+    if action == "unpin":
+        for p in posts:
+            extra = dict(p.extra_data or {})
+            extra["is_pinned"] = False
+            p.extra_data = extra
+        db.commit()
+        return {"affected": len(posts), "action": "unpin"}
+
+    if action == "move":
+        if not target_board_slug:
+            raise ValueError("이동할 대상 게시판 슬러그를 선택해 주세요.")
+        target_board = get_board_by_slug(db, target_board_slug)
+        if not target_board:
+            raise ValueError("이동 대상 게시판을 찾을 수 없습니다.")
+        if target_board.id == board.id:
+            raise ValueError("현재 게시판과 동일한 게시판으로는 이동할 수 없습니다.")
+        for p in posts:
+            p.board_id = target_board.id
+            p.board_seq = _allocate_next_board_seq(db, target_board.id)
+        db.commit()
+        return {
+            "affected": len(posts),
+            "action": "move",
+            "target_board_slug": target_board.slug,
+            "target_board_name": target_board.name,
+        }
+
+    raise ValueError(f"지원하지 않는 일괄 작업입니다: {action}")
+
+
+def export_posts_csv(
+    db: Session,
+    board: BoardConfig,
+    current_user: Optional[User],
+    keyword: str = "",
+    category: Optional[str] = None,
+) -> bytes:
+    """게시판 목록 UTF-8 BOM CSV 내보내기 (Excel 한글 호환)"""
+    import csv
+    import io
+
+    _, posts = get_post_list(
+        db,
+        board_id=board.id,
+        skip=0,
+        limit=2000,
+        user=current_user,
+        keyword=keyword,
+        board=board,
+        category=category or "",
+        use_pin=is_board_pin_enabled(board.options),
+    )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["번호", "카테고리", "제목", "작성자", "고정공지", "조회수", "작성일", "상태"])
+    for p in posts:
+        if isinstance(p, dict):
+            extra = p.get("extra_data") if isinstance(p.get("extra_data"), dict) else {}
+            create_dt = p.get("create_date")
+            dt_str = create_dt.strftime("%Y-%m-%d %H:%M") if hasattr(create_dt, "strftime") else str(create_dt or "")
+            writer.writerow([
+                p.get("id"),
+                extra.get("category") or "",
+                p.get("title") or "",
+                p.get("user_name") or "",
+                "Y" if (p.get("is_pinned") or extra.get("is_pinned")) else "N",
+                p.get("view_count") or 0,
+                dt_str,
+                p.get("status") or "published",
+            ])
+        else:
+            extra = p.extra_data if isinstance(p.extra_data, dict) else {}
+            writer.writerow([
+                p.id,
+                extra.get("category") or "",
+                p.title or "",
+                getattr(p, "user_name", None) or mask_post_author_name(p, current_user, board, db=db),
+                "Y" if is_post_effectively_pinned(p) else "N",
+                p.view_count or 0,
+                p.create_date.strftime("%Y-%m-%d %H:%M") if p.create_date else "",
+                p.status or "published",
+            ])
+
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")

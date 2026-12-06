@@ -97,6 +97,7 @@ def admin_update_page(
         if existing:
             raise HTTPException(status_code=400, detail="이미 사용 중인 슬러그입니다.")
 
+    page_crud.save_page_revision(db, db_page, actor=current_admin, reason="UPDATE")
     updated = page_crud.update_page(db, db_page, page_in)
     safe_log_audit(
         db=db,
@@ -134,6 +135,75 @@ def admin_delete_page(
         resource_id=str(page_id),
     )
     return {"message": "success"}
+
+
+@router.get("/admin/{page_id}/revisions")
+def admin_list_page_revisions(
+    page_id: int,
+    limit: int = 20,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(check_page_admin),
+):
+    """[관리자용] 페이지 수정 이력(버전 스냅샷) 목록 조회"""
+    db_page = page_crud.get_page_by_id(db, page_id)
+    if not db_page:
+        raise HTTPException(status_code=404, detail="페이지를 찾을 수 없습니다.")
+    return {
+        "page_id": page_id,
+        "slug": db_page.slug,
+        "revisions": page_crud.list_page_revisions(db, page_id, limit=limit),
+    }
+
+
+@router.post("/admin/{page_id}/revisions/{rev_id}/restore", response_model=page_schema.PageResponse)
+def admin_restore_page_revision(
+    page_id: int,
+    rev_id: int,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(check_page_admin_write),
+):
+    """[관리자용] 특정 리비전으로 페이지 1클릭 롤백"""
+    db_page = page_crud.get_page_by_id(db, page_id)
+    if not db_page:
+        raise HTTPException(status_code=404, detail="페이지를 찾을 수 없습니다.")
+    restored = page_crud.restore_page_revision(db, db_page, rev_id, actor=current_admin)
+    if not restored:
+        raise HTTPException(status_code=404, detail="복원할 리비전을 찾을 수 없습니다.")
+    safe_log_audit(
+        db=db,
+        app_id="page",
+        log_type="CHANGE",
+        action="PAGE_RESTORE",
+        title=f"페이지 롤백: {restored.title} (리비전 #{rev_id})",
+        user=current_admin,
+        resource_type="page",
+        resource_id=str(restored.id),
+    )
+    return restored
+
+
+@router.post("/admin/{page_id}/duplicate", response_model=page_schema.PageResponse)
+def admin_duplicate_page(
+    page_id: int,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(check_page_admin_write),
+):
+    """[관리자용] 기존 페이지를 DRAFT 복사본으로 복제"""
+    db_page = page_crud.get_page_by_id(db, page_id)
+    if not db_page:
+        raise HTTPException(status_code=404, detail="페이지를 찾을 수 없습니다.")
+    duplicated = page_crud.duplicate_page(db, db_page)
+    safe_log_audit(
+        db=db,
+        app_id="page",
+        log_type="CHANGE",
+        action="PAGE_DUPLICATE",
+        title=f"페이지 복제: {db_page.slug} -> {duplicated.slug}",
+        user=current_admin,
+        resource_type="page",
+        resource_id=str(duplicated.id),
+    )
+    return duplicated
 
 
 # --- [사용자용 API] ---

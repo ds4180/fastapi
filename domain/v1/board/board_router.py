@@ -97,6 +97,9 @@ def get_post_detail(
         read_receipt_service.ensure_post_read_recorded(db, post.id, current_user.id)
 
     setattr(post, "user_name", board_crud.mask_post_author_name(post, current_user, post.board, db=db))
+    adj = board_crud.get_adjacent_posts(db, post, current_user)
+    setattr(post, "prev_post", adj["prev_post"])
+    setattr(post, "next_post", adj["next_post"])
 
     return post
 
@@ -236,6 +239,83 @@ def post_delete(
         resource_id=str(post_id),
     )
     return {"message": "success"}
+
+
+@router.post("/bulk/{slug}")
+def post_bulk_action(
+    slug: str,
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """게시판 관리자 일괄 작업 (delete / pin / unpin / move)"""
+    board = board_crud.get_board_by_slug(db, slug)
+    if not board:
+        raise HTTPException(status_code=404, detail="게시판을 찾을 수 없습니다.")
+    if not board_crud.is_board_admin(current_user, board, db=db):
+        raise HTTPException(status_code=403, detail="게시판 관리자만 일괄 작업을 수행할 수 있습니다.")
+
+    action = str(payload.get("action") or "").strip().lower()
+    post_ids = payload.get("post_ids") or []
+    target_board_slug = payload.get("target_board_slug")
+
+    try:
+        result = board_crud.bulk_operate_posts(
+            db=db,
+            board=board,
+            post_ids=post_ids,
+            action=action,
+            target_board_slug=target_board_slug,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    from core.audit import safe_log_audit
+    safe_log_audit(
+        db=db,
+        app_id="board",
+        log_type="CHANGE",
+        action=f"POST_BULK_{action.upper()}",
+        title=f"게시글 일괄 {action} ({result.get('affected', 0)}건)",
+        user=current_user,
+        resource_type="board",
+        resource_id=slug,
+        message=f"대상 ID: {post_ids[:20]}",
+    )
+    return result
+
+
+@router.get("/export/{slug}")
+def export_board_csv(
+    slug: str,
+    keyword: str = "",
+    category: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+):
+    """게시판 목록 엑셀(CSV UTF-8 BOM) 내보내기"""
+    from fastapi.responses import Response
+    from urllib.parse import quote
+
+    board = board_crud.get_board_by_slug(db, slug)
+    if not board:
+        raise HTTPException(status_code=404, detail="게시판을 찾을 수 없습니다.")
+    if not can_access_board(current_user, board, action="read"):
+        raise HTTPException(status_code=403, detail="이 게시판 목록을 내보낼 권한이 없습니다.")
+
+    csv_bytes = board_crud.export_posts_csv(
+        db=db,
+        board=board,
+        current_user=current_user,
+        keyword=keyword,
+        category=category,
+    )
+    filename = quote(f"{board.slug}_posts.csv")
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
 
 @router.get("/landing", response_model=board_schema.LandingPageResponse)
 def get_landing_info(

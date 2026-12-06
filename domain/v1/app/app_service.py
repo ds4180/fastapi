@@ -66,6 +66,9 @@ def _load_board_app_data(
                 db.commit()
                 db.refresh(post)
             setattr(post, "user_name", board_crud.mask_post_author_name(post, current_user, board))
+            adj = board_crud.get_adjacent_posts(db, post, current_user)
+            setattr(post, "prev_post", adj["prev_post"])
+            setattr(post, "next_post", adj["next_post"])
             result["instance"] = post
             result["bindings"] = resolve_board_services(db, board, user=current_user)
         return result
