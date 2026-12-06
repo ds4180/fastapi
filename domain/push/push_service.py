@@ -79,19 +79,45 @@ def _build_push_payload(title: str, body: str, url: str = "/") -> str:
     }, ensure_ascii=False)
 
 
+def _classify_delivery_status(total: int, sent: int, failed: int) -> str:
+    if total <= 0:
+        return "NO_TARGETS"
+    if failed <= 0:
+        return "ALL_SENT"
+    if sent > 0:
+        return "PARTIAL_FAILED"
+    return "ALL_FAILED"
+
+
 def _dispatch_push(db: Session, subscriptions: list, title: str, body: str, url: str = "/") -> dict:
     """
     [공통 Web Push 발송 및 만료 구독(404/410) 자동 정리기]
+    - 개별 기기 실패 사유(status_code, error)와 재발송 대상(failed_sub_ids)을 구조화해
+      SystemTask.result에 기록하여 /v1/admin/pushs에서 원인과 재발송을 통합 관제할 수 있게 합니다.
     """
     if not subscriptions:
-        return {"sent": 0, "failed": 0, "cleaned": 0}
+        return {
+            "total": 0,
+            "sent": 0,
+            "failed": 0,
+            "cleaned": 0,
+            "delivery_status": "NO_TARGETS",
+            "failed_sub_ids": [],
+            "failed_details": [],
+            "status_summary": {},
+        }
 
     payload = _build_push_payload(title, body, url)
     sent = 0
     failed = 0
     expired_ids: list[int] = []
+    failed_sub_ids: list[int] = []
+    failed_details: list[dict[str, Any]] = []
+    status_summary: dict[str, int] = {}
 
     for sub in subscriptions:
+        sub_id = getattr(sub, "id", None)
+        user_id = getattr(sub, "user_id", None)
         try:
             webpush(
                 subscription_info={
@@ -107,13 +133,43 @@ def _dispatch_push(db: Session, subscriptions: list, title: str, body: str, url:
         except WebPushException as e:
             failed += 1
             status_code = getattr(getattr(e, "response", None), "status_code", None)
-            if status_code in (404, 410) and getattr(sub, "id", None) is not None:
-                expired_ids.append(sub.id)
+            code_key = str(status_code) if status_code is not None else "webpush_error"
+            status_summary[code_key] = status_summary.get(code_key, 0) + 1
+
+            is_expired = status_code in (404, 410) and sub_id is not None
+            if is_expired:
+                expired_ids.append(sub_id)
             else:
+                if sub_id is not None:
+                    failed_sub_ids.append(sub_id)
                 logger.warning(f"WebPush 실패 ({sub.endpoint}): {e}")
+
+            if len(failed_details) < 20:
+                failed_details.append(
+                    {
+                        "sub_id": sub_id,
+                        "user_id": user_id,
+                        "status_code": status_code,
+                        "cleaned": is_expired,
+                        "error": str(e)[:180],
+                    }
+                )
         except Exception as e:
             failed += 1
+            status_summary["exception"] = status_summary.get("exception", 0) + 1
+            if sub_id is not None:
+                failed_sub_ids.append(sub_id)
             logger.warning(f"Push 예외 ({sub.endpoint}): {e}")
+            if len(failed_details) < 20:
+                failed_details.append(
+                    {
+                        "sub_id": sub_id,
+                        "user_id": user_id,
+                        "status_code": None,
+                        "cleaned": False,
+                        "error": str(e)[:180],
+                    }
+                )
 
     cleaned = 0
     if expired_ids:
@@ -129,7 +185,17 @@ def _dispatch_push(db: Session, subscriptions: list, title: str, body: str, url:
             db.rollback()
             logger.warning(f"만료 구독 정리 실패: {e}")
 
-    return {"sent": sent, "failed": failed, "cleaned": cleaned}
+    total = len(subscriptions)
+    return {
+        "total": total,
+        "sent": sent,
+        "failed": failed,
+        "cleaned": cleaned,
+        "delivery_status": _classify_delivery_status(total, sent, failed),
+        "failed_sub_ids": failed_sub_ids,
+        "failed_details": failed_details,
+        "status_summary": status_summary,
+    }
 
 
 def enqueue_web_push(
@@ -181,6 +247,14 @@ def execute_web_push_task(payload: dict, db: Session) -> dict:
 
     if mode == "all":
         return send_push_to_all(title=title, body=body, url=url, db=db)
+    if mode == "subscriptions":
+        return send_push_to_subscriptions(
+            subscription_ids=[int(sid) for sid in (payload.get("subscription_ids") or [])],
+            title=title,
+            body=body,
+            url=url,
+            db=db,
+        )
     if mode == "user":
         return send_push_to_user(
             user_id=int(payload["user_id"]),
@@ -239,6 +313,7 @@ def execute_web_push_task(payload: dict, db: Session) -> dict:
 
 _FN_TO_PUSH_MODE = {
     "send_push_to_all": "all",
+    "send_push_to_subscriptions": "subscriptions",
     "send_push_to_user": "user",
     "send_push_to_users": "users",
     "send_push_to_rank": "rank",
@@ -305,6 +380,33 @@ def send_push_to_all(title: str, body: str, url: str = "/", db: Session = None):
 
     try:
         subscriptions = db.query(PushSubscription).all()
+        return _dispatch_push(db, subscriptions, title, body, url)
+    finally:
+        if own_session:
+            db.close()
+
+
+def send_push_to_subscriptions(
+    subscription_ids: Iterable[int],
+    title: str,
+    body: str,
+    url: str = "/",
+    db: Session = None,
+):
+    """
+    [특정 구독 기기 ID 목록 타겟 Web Push 발송 (실패 기기 재발송 / 단건 테스트용)]
+    """
+    ids = [int(sid) for sid in set(subscription_ids) if sid is not None]
+    if not ids:
+        return _dispatch_push(db, [], title, body, url)
+
+    own_session = False
+    if db is None:
+        db = SessionLocal()
+        own_session = True
+
+    try:
+        subscriptions = db.query(PushSubscription).filter(PushSubscription.id.in_(ids)).all()
         return _dispatch_push(db, subscriptions, title, body, url)
     finally:
         if own_session:
@@ -440,6 +542,7 @@ def send_push_to_groups(
     body: str,
     url: str = "/",
     exclude_user_id: Optional[int] = None,
+    db: Session = None,
 ):
     """
     [특정 그룹(주그룹/부그룹) 소속 구독자 대상 Web Push 발송]
@@ -448,15 +551,23 @@ def send_push_to_groups(
 
     target_groups = {str(g) for g in groups if g}
     if not target_groups:
-        return {"sent": 0, "failed": 0, "cleaned": 0}
+        return _dispatch_push(db, [], title, body, url)
 
-    with SessionLocal() as db:
+    own_session = False
+    if db is None:
+        db = SessionLocal()
+        own_session = True
+
+    try:
         target_subs = _filter_allowed_subscriptions(
             db,
             lambda u: bool(get_user_groups(u) & target_groups),
             exclude_user_id=exclude_user_id,
         )
         return _dispatch_push(db, target_subs, title, body, url)
+    finally:
+        if own_session:
+            db.close()
 
 
 def send_push_to_app_users(
@@ -466,6 +577,7 @@ def send_push_to_app_users(
     url: str = "/",
     action: str = "read",
     exclude_user_id: Optional[int] = None,
+    db: Session = None,
 ):
     """
     [AppRegistry 4단계 권한(can_access_app) 충족 구독자 대상 범용 푸시 발송]
@@ -474,10 +586,15 @@ def send_push_to_app_users(
     from models import AppRegistry
     from core.permission import can_access_app
 
-    with SessionLocal() as db:
+    own_session = False
+    if db is None:
+        db = SessionLocal()
+        own_session = True
+
+    try:
         app_obj = db.query(AppRegistry).filter(AppRegistry.app_id == app_id).first()
         if not app_obj:
-            return {"sent": 0, "failed": 0, "cleaned": 0}
+            return _dispatch_push(db, [], title, body, url)
 
         target_subs = _filter_allowed_subscriptions(
             db,
@@ -485,6 +602,9 @@ def send_push_to_app_users(
             exclude_user_id=exclude_user_id,
         )
         return _dispatch_push(db, target_subs, title, body, url)
+    finally:
+        if own_session:
+            db.close()
 
 
 def send_push_to_board_readers(
@@ -493,6 +613,7 @@ def send_push_to_board_readers(
     body: str,
     url: str = "/",
     exclude_user_id: Optional[int] = None,
+    db: Session = None,
 ):
     """
     [게시판 4단계 열람 권한(can_access_board) 충족 구독자 대상 비동기 푸시 발송]
@@ -500,10 +621,15 @@ def send_push_to_board_readers(
     from models import BoardConfig
     from core.permission import can_access_board
 
-    with SessionLocal() as db:
+    own_session = False
+    if db is None:
+        db = SessionLocal()
+        own_session = True
+
+    try:
         board = db.query(BoardConfig).filter(BoardConfig.id == board_id).first()
         if not board:
-            return {"sent": 0, "failed": 0, "cleaned": 0}
+            return _dispatch_push(db, [], title, body, url)
 
         target_subs = _filter_allowed_subscriptions(
             db,
@@ -511,6 +637,9 @@ def send_push_to_board_readers(
             exclude_user_id=exclude_user_id,
         )
         return _dispatch_push(db, target_subs, title, body, url)
+    finally:
+        if own_session:
+            db.close()
 
 
 PUSH_DOMAIN_OPTIONS_KEY = "PUSH_DOMAIN_OPTIONS"

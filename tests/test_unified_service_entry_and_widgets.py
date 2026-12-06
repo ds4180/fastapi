@@ -541,5 +541,83 @@ def test_web_push_enqueues_and_executes_via_system_task_queue(db_session):
     assert task.payload["user_ids"] == [10, 20]
 
     res = TASK_HANDLERS["WEB_PUSH"](task, db_session)
-    assert res == {"sent": 0, "failed": 0, "cleaned": 0}
+    assert res["sent"] == 0
+    assert res["failed"] == 0
+    assert res["cleaned"] == 0
+    assert res["delivery_status"] == "NO_TARGETS"
     assert task.progress_pct == 100
+
+
+def test_web_push_partial_failure_details_and_resend_failed_only(db_session, monkeypatch):
+    from types import SimpleNamespace
+    from pywebpush import WebPushException
+    from domain.push import push_service
+    from domain.push.push_admin_router import list_push_tasks, resend_push_task
+    from domain.system.task_worker import TASK_HANDLERS
+    from models import PushSubscription, SystemTask, User
+
+    u1 = User(username="push_ok", email="ok@test.local", password="x", real_name="성공사원")
+    u2 = User(username="push_fail", email="fail@test.local", password="x", real_name="실패사원")
+    u3 = User(username="push_gone", email="gone@test.local", password="x", real_name="만료사원")
+    db_session.add_all([u1, u2, u3])
+    db_session.flush()
+
+    s_ok = PushSubscription(user_id=u1.id, endpoint="https://push.local/ok", p256dh="k1", auth="a1")
+    s_fail = PushSubscription(user_id=u2.id, endpoint="https://push.local/fail", p256dh="k2", auth="a2")
+    s_gone = PushSubscription(user_id=u3.id, endpoint="https://push.local/gone", p256dh="k3", auth="a3")
+    db_session.add_all([s_ok, s_fail, s_gone])
+    db_session.commit()
+
+    def fake_webpush(subscription_info, **kwargs):
+        ep = subscription_info["endpoint"]
+        if ep.endswith("/fail"):
+            err = WebPushException("VAPID 403 forbidden")
+            err.response = SimpleNamespace(status_code=403)
+            raise err
+        if ep.endswith("/gone"):
+            err = WebPushException("Gone 410")
+            err.response = SimpleNamespace(status_code=410)
+            raise err
+        return True
+
+    monkeypatch.setattr(push_service, "webpush", fake_webpush)
+
+    tid = push_service.enqueue_web_push(
+        mode="all",
+        payload={"title": "공지", "body": "테스트 본문", "url": "/"},
+        db=db_session,
+        priority=1,
+    )
+    task = db_session.query(SystemTask).filter(SystemTask.id == tid).first()
+    res = TASK_HANDLERS["WEB_PUSH"](task, db_session)
+    task.status = "SUCCESS"
+    task.result = res
+    db_session.commit()
+
+    assert res["total"] == 3
+    assert res["sent"] == 1
+    assert res["failed"] == 2
+    assert res["cleaned"] == 1
+    assert res["delivery_status"] == "PARTIAL_FAILED"
+    assert res["failed_sub_ids"] == [s_fail.id]
+    assert res["status_summary"] == {"403": 1, "410": 1}
+
+    # list_push_tasks 검증
+    listing = list_push_tasks(delivery_filter="partial_failed", limit=20, db=db_session, admin=u1)
+    assert listing["summary"]["partial_failed_count"] >= 1
+    assert len(listing["items"]) == 1
+    item = listing["items"][0]
+    assert item["delivery_status"] == "PARTIAL_FAILED"
+    assert item["result"]["retryable_failed_count"] == 1
+    assert len(item["result"]["failed_details"]) == 2
+
+    # 실패 기기만 재발송 검증
+    resend_res = resend_push_task(task_id=tid, body={"scope": "failed_only"}, db=db_session, admin=u1)
+    assert resend_res["queued"] is True
+    assert resend_res["scope"] == "failed_only"
+    assert resend_res["target_count"] == 1
+
+    retry_task = db_session.query(SystemTask).filter(SystemTask.id == resend_res["task_id"]).first()
+    assert retry_task.payload["mode"] == "subscriptions"
+    assert retry_task.payload["subscription_ids"] == [s_fail.id]
+    assert retry_task.payload["retry_of_task_id"] == tid
