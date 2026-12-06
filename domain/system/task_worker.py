@@ -31,6 +31,16 @@ def register_handler(task_type: str):
 
 # --- [실제 작업 처리기] ---
 
+@register_handler("WEB_PUSH")
+def handle_web_push(task: SystemTask, db: Session):
+    """[v3.8] SystemTask 큐 기반 웹 푸시 순차 발송 처리기"""
+    from domain.push.push_service import execute_web_push_task
+
+    res = execute_web_push_task(task.payload or {}, db)
+    task.progress_pct = 100
+    return res
+
+
 @register_handler("DISPATCH_AUTO_ANNOUNCE")
 def handle_dispatch_auto_announce(task: SystemTask, db: Session):
     """명일 배차 자동 고지 시각(D-1 xx:yy)을 감시하여 자동 확정 및 알림/웹푸시를 발송합니다."""

@@ -89,6 +89,13 @@ DEFAULT_TASK_METADATA: Dict[str, Dict[str, Any]] = {
         "icon": "solar:shield-warning-bold-duotone",
         "example": {"file_path": "/app/uploads/PUBLIC/sample.jpg", "asset_id": 1},
     },
+    "WEB_PUSH": {
+        "label": "웹 푸시 알림 순차 발송",
+        "description": "배차·휴무·공지·설문·게시판 등에서 발생한 Web Push를 큐에서 우선순위에 따라 순차 발송합니다.",
+        "category": "알림/소통",
+        "icon": "solar:bell-bing-bold-duotone",
+        "example": {"mode": "users", "user_ids": [1], "title": "사내 알림", "body": "내용", "url": "/"},
+    },
 }
 
 DEFAULT_CORE_SCHEDULES: List[Dict[str, Any]] = [

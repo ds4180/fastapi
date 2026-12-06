@@ -515,3 +515,31 @@ def test_document_media_lifecycle_create_update_delete(db_session):
     db_session.refresh(a_private)
     assert a_keep.is_deleted is True
     assert a_private.is_deleted is False
+
+
+def test_web_push_enqueues_and_executes_via_system_task_queue(db_session):
+    from domain.push import push_service
+    from domain.system.task_worker import TASK_HANDLERS
+    from models import SystemTask
+
+    assert "WEB_PUSH" in TASK_HANDLERS
+
+    push_service.dispatch_push_async(
+        push_service.send_push_to_users,
+        user_ids=[10, 20],
+        title="배차 확정",
+        body="내일 배차가 확정되었습니다.",
+        url="/v1/custom/dispatch",
+        db=db_session,
+    )
+
+    task = db_session.query(SystemTask).filter(SystemTask.task_type == "WEB_PUSH").first()
+    assert task is not None
+    assert task.status == "PENDING"
+    assert task.priority == 2
+    assert task.payload["mode"] == "users"
+    assert task.payload["user_ids"] == [10, 20]
+
+    res = TASK_HANDLERS["WEB_PUSH"](task, db_session)
+    assert res == {"sent": 0, "failed": 0, "cleaned": 0}
+    assert task.progress_pct == 100

@@ -241,47 +241,36 @@ def notify(
 
     if should_send_push:
         try:
-            from domain.push.push_service import (
-                dispatch_push_async,
-                send_push_to_all,
-                send_push_to_users,
-            )
+            from domain.push.push_service import enqueue_web_push
+
             push_title = title or ("🚨 [긴급 공지]" if level >= 4 else "📢 [사내 알림]")
             push_url = link or "/"
+            push_priority = 1 if level >= 4 else 2
             if resolved_uids:
-                if background_tasks:
-                    background_tasks.add_task(
-                        send_push_to_users,
-                        user_ids=list(resolved_uids),
-                        title=push_title,
-                        body=message,
-                        url=push_url,
-                    )
-                else:
-                    dispatch_push_async(
-                        send_push_to_users,
-                        user_ids=list(resolved_uids),
-                        title=push_title,
-                        body=message,
-                        url=push_url,
-                    )
+                enqueue_web_push(
+                    mode="users",
+                    payload={
+                        "user_ids": list(resolved_uids),
+                        "title": push_title,
+                        "body": message,
+                        "url": push_url,
+                    },
+                    db=db,
+                    priority=push_priority,
+                )
             else:
-                if background_tasks:
-                    background_tasks.add_task(
-                        send_push_to_all,
-                        title=push_title,
-                        body=message,
-                        url=push_url,
-                    )
-                else:
-                    dispatch_push_async(
-                        send_push_to_all,
-                        title=push_title,
-                        body=message,
-                        url=push_url,
-                    )
+                enqueue_web_push(
+                    mode="all",
+                    payload={
+                        "title": push_title,
+                        "body": message,
+                        "url": push_url,
+                    },
+                    db=db,
+                    priority=push_priority,
+                )
         except Exception as e:
-            logger.warning(f"⚠️ [core.notify] Web Push 발송 예약 실패 (무시됨): {e}")
+            logger.warning(f"⚠️ [core.notify] Web Push 태스크 큐 예약 실패 (무시됨): {e}")
 
     logger.info(f"🔔 [core.notify] {len(created_items)}명에게 알림 디스패치 완료 (category={category}, level={level})")
     return created_items

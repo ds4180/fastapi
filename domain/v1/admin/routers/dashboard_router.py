@@ -3,6 +3,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
+from core.audit import safe_log_audit
 from core.deps import get_current_user
 from core.exceptions import AccessDeniedError
 from core.permission import (
@@ -243,11 +244,35 @@ def check_admin(
 @router.get("/access")
 def get_admin_access(
     path: Optional[str] = Query(default=None, description="검증할 /v1/admin 하위 경로"),
+    audit: bool = Query(default=False, description="실제 라우트 진입 차단 시 SECURITY 감사로그 기록 여부"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """현재 로그인 사용자의 /v1/admin 관제탑 및 특정 하위 경로 접근 권한을 DB AppRegistry 기준으로 실시간 판별"""
-    return evaluate_admin_path_access(db, current_user, path=path)
+    result = evaluate_admin_path_access(db, current_user, path=path)
+    if audit and not result.get("can_access_path"):
+        target_app_id = result.get("target_app_id") or "dashboard"
+        reason = result.get("path_reason") or result.get("reason") or "insufficient"
+        req_path = path or "/v1/admin"
+        safe_log_audit(
+            db=db,
+            app_id=target_app_id,
+            log_type="SECURITY",
+            severity="WARN",
+            action="ACCESS_DENIED",
+            title=f"관리자 경로 접근 차단: {req_path}",
+            user=current_user,
+            resource_type="admin_route",
+            resource_id=req_path,
+            message=f"사용자 '{current_user.username}'(Lv.{get_user_rank(current_user)})의 '{req_path}' 진입이 차단되었습니다. (사유: {reason})",
+            metadata={
+                "path": req_path,
+                "target_app_id": target_app_id,
+                "reason": reason,
+                "user_rank": get_user_rank(current_user),
+            },
+        )
+    return result
 
 
 @router.get("/dashboard")

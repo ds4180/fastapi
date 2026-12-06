@@ -178,10 +178,10 @@ async def create_alert(
             }
         )
     elif send_push_flag:
-        # 알림함 미기록("팝업만")이라도 사용자가 Web Push를 명시적으로 켠 경우 대상에 맞춰 푸시 발송
+        # 알림함 미기록("팝업만")이라도 사용자가 Web Push를 명시적으로 켠 경우 WEB_PUSH 큐에 예약
         try:
             from core.notify import resolve_target_user_ids
-            from domain.push.push_service import send_push_to_users
+            from domain.push.push_service import enqueue_web_push
 
             resolved_uids = resolve_target_user_ids(
                 db,
@@ -189,20 +189,29 @@ async def create_alert(
                 target_groups=[alert_create.target_group] if alert_create.target_group else None,
             )
             push_url = alert_create.redirect_url or "/"
+            push_priority = 1 if (alert_create.level or 1) >= 4 else 2
             if resolved_uids:
-                background_tasks.add_task(
-                    send_push_to_users,
-                    user_ids=list(resolved_uids),
-                    title=inbox_title,
-                    body=alert_create.message,
-                    url=push_url,
+                enqueue_web_push(
+                    mode="users",
+                    payload={
+                        "user_ids": list(resolved_uids),
+                        "title": inbox_title,
+                        "body": alert_create.message,
+                        "url": push_url,
+                    },
+                    db=db,
+                    priority=push_priority,
                 )
             elif not target_uids and not alert_create.target_group:
-                background_tasks.add_task(
-                    send_push_to_all,
-                    title=inbox_title,
-                    body=alert_create.message,
-                    url=push_url,
+                enqueue_web_push(
+                    mode="all",
+                    payload={
+                        "title": inbox_title,
+                        "body": alert_create.message,
+                        "url": push_url,
+                    },
+                    db=db,
+                    priority=push_priority,
                 )
         except Exception:
             pass

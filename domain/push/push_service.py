@@ -132,8 +132,148 @@ def _dispatch_push(db: Session, subscriptions: list, title: str, body: str, url:
     return {"sent": sent, "failed": failed, "cleaned": cleaned}
 
 
+def enqueue_web_push(
+    mode: str,
+    payload: dict,
+    db: Session = None,
+    priority: int = 2,
+) -> Optional[int]:
+    """
+    [SystemTask 큐 기반 웹 푸시 예약]
+    - 데몬 스레드 무제한 생성 대신 DB 비동기 작업 큐(WEB_PUSH)에 적재하여
+      워커가 우선순위(기본 2)에 따라 순차 발송·실패 재시도·이력 관제를 수행합니다.
+    """
+    from domain.system.task_service import enqueue_task
+
+    task_payload = {"mode": mode, **(payload or {})}
+    if db is not None:
+        task = enqueue_task(
+            db,
+            task_type="WEB_PUSH",
+            payload=task_payload,
+            priority=priority,
+            tags=["web_push", mode],
+        )
+        db.commit()
+        return getattr(task, "id", None)
+
+    own_db = SessionLocal()
+    try:
+        task = enqueue_task(
+            own_db,
+            task_type="WEB_PUSH",
+            payload=task_payload,
+            priority=priority,
+            tags=["web_push", mode],
+        )
+        own_db.commit()
+        return getattr(task, "id", None)
+    finally:
+        own_db.close()
+
+
+def execute_web_push_task(payload: dict, db: Session) -> dict:
+    """[task_worker 전용] WEB_PUSH 태스크 페이로드를 해석하여 실제 Web Push를 순차 발송합니다."""
+    mode = (payload or {}).get("mode", "all")
+    title = payload.get("title") or "알림"
+    body = payload.get("body") or ""
+    url = payload.get("url") or "/"
+
+    if mode == "all":
+        return send_push_to_all(title=title, body=body, url=url, db=db)
+    if mode == "user":
+        return send_push_to_user(
+            user_id=int(payload["user_id"]),
+            title=title,
+            body=body,
+            url=url,
+            db=db,
+        )
+    if mode == "users":
+        return send_push_to_users(
+            user_ids=[int(uid) for uid in (payload.get("user_ids") or [])],
+            title=title,
+            body=body,
+            url=url,
+            db=db,
+        )
+    if mode == "rank":
+        return send_push_to_rank(
+            min_rank=int(payload.get("min_rank", 1)),
+            title=title,
+            body=body,
+            url=url,
+            exclude_user_id=payload.get("exclude_user_id"),
+            db=db,
+        )
+    if mode == "groups":
+        return send_push_to_groups(
+            groups=list(payload.get("groups") or []),
+            title=title,
+            body=body,
+            url=url,
+            exclude_user_id=payload.get("exclude_user_id"),
+            db=db,
+        )
+    if mode == "app_users":
+        return send_push_to_app_users(
+            app_id=str(payload["app_id"]),
+            title=title,
+            body=body,
+            url=url,
+            action=payload.get("action", "read"),
+            exclude_user_id=payload.get("exclude_user_id"),
+            db=db,
+        )
+    if mode == "board_readers":
+        return send_push_to_board_readers(
+            board_id=int(payload["board_id"]),
+            title=title,
+            body=body,
+            url=url,
+            exclude_user_id=payload.get("exclude_user_id"),
+            db=db,
+        )
+    raise ValueError(f"지원하지 않는 WEB_PUSH 모드입니다: {mode}")
+
+
+_FN_TO_PUSH_MODE = {
+    "send_push_to_all": "all",
+    "send_push_to_user": "user",
+    "send_push_to_users": "users",
+    "send_push_to_rank": "rank",
+    "send_push_to_groups": "groups",
+    "send_push_to_app_users": "app_users",
+    "send_push_to_board_readers": "board_readers",
+}
+
+
 def dispatch_push_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-    """HTTP 요청 응답을 블로킹하지 않고 데몬 스레드에서 푸시 발송을 실행합니다."""
+    """
+    [v3.8 큐 기반 비동기 푸시 디스패처]
+    - 표준 send_push_to_* 함수 호출을 자동으로 SystemTask('WEB_PUSH') 큐에 적재하여
+      워커가 순차 발송·재시도·이력 관제를 수행하도록 전환합니다.
+    - 커스텀 함수이거나 큐 적재 예외 시에만 기존 데몬 스레드로 안전 폴백합니다.
+    """
+    mode = _FN_TO_PUSH_MODE.get(getattr(fn, "__name__", ""))
+    if mode:
+        try:
+            import inspect
+
+            bound = inspect.signature(fn).bind_partial(*args, **kwargs)
+            bound.apply_defaults()
+            raw_args = dict(bound.arguments)
+            passed_db = raw_args.pop("db", None)
+            # JSON 직렬화 안전 정규화 (set/tuple -> list)
+            clean_payload = {
+                k: (list(v) if isinstance(v, (set, tuple)) else v)
+                for k, v in raw_args.items()
+            }
+            enqueue_web_push(mode=mode, payload=clean_payload, db=passed_db)
+            return
+        except Exception as e:
+            logger.warning(f"WEB_PUSH 태스크 큐 적재 실패, 데몬 스레드 폴백: {e}")
+
     def _runner():
         try:
             fn(*args, **kwargs)
