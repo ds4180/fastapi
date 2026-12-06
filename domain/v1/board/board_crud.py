@@ -224,6 +224,10 @@ def get_post_list(
     use_pin: bool = True,
     board: Optional[BoardConfig] = None,
     status_filter: str = "",
+    unread_only: bool = False,
+    mine_only: bool = False,
+    date_from: str = "",
+    date_to: str = "",
 ):
     if board is None:
         board = db.query(BoardConfig).filter(BoardConfig.id == board_id).first()
@@ -257,11 +261,37 @@ def get_post_list(
 
     cat_filter = (category or "").strip()
     st_filter = (status_filter or "").strip().lower()
+    df_dt = _parse_iso_dt(date_from)
+    dt_dt = _parse_iso_dt(date_to)
+    if dt_dt and len((date_to or "").strip()) == 10:
+        dt_dt = dt_dt.replace(hour=23, minute=59, second=59)
+
+    user_read_all_ids: set[int] = set()
+    if unread_only and user:
+        r_rows = (
+            db.query(PostServiceEntry.post_id)
+            .filter(
+                PostServiceEntry.service_id == "read_receipt",
+                PostServiceEntry.user_id == user.id,
+                PostServiceEntry.post_id.isnot(None),
+            )
+            .all()
+        )
+        user_read_all_ids = {int(pid) for (pid,) in r_rows if pid is not None}
+
     now_dt = datetime.now()
     admin_rank = get_board_admin_rank(db)
     visible_posts: List[Post] = []
     for p in all_posts:
         if not can_view_post(p, user, board, db=db, admin_rank=admin_rank):
+            continue
+        if mine_only and user and p.user_id != user.id:
+            continue
+        if unread_only and user and p.id in user_read_all_ids:
+            continue
+        if df_dt and p.create_date and p.create_date < df_dt:
+            continue
+        if dt_dt and p.create_date and p.create_date > dt_dt:
             continue
         p_extra = p.extra_data if isinstance(p.extra_data, dict) else {}
         if cat_filter and cat_filter != "전체":
@@ -658,3 +688,315 @@ def export_posts_csv(
             ])
 
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+
+# ============================================================================
+# [게시글 수정 이력(버전 롤백) · 복제 · 첨부 ZIP · 댓글 고정/채택 · 상태 트래커 · 연관 링크]
+# ============================================================================
+
+def save_post_revision(db: Session, db_post: Post, actor: Optional[User] = None, reason: str = "UPDATE"):
+    """게시글 수정·롤백 직전 스냅샷을 PostServiceEntry 영구 원장에 저장 (최근 20개 유지)"""
+    ts_ms = int(datetime.now().timestamp() * 1000)
+    editor_name = (
+        (getattr(actor, "real_name", None) or getattr(actor, "username", None) or "사용자")
+        if actor
+        else "시스템"
+    )
+    entry = PostServiceEntry(
+        host_type="board",
+        host_key=f"post_rev:{db_post.id}:{ts_ms}",
+        post_id=db_post.id,
+        service_id="post_revision",
+        user_id=getattr(actor, "id", None),
+        value_str=reason[:120],
+        value_num=len(db_post.content or ""),
+        payload_json={
+            "title": db_post.title,
+            "content": db_post.content or "",
+            "content_json": db_post.content_json,
+            "extra_data": db_post.extra_data or {},
+            "status": db_post.status or "published",
+            "editor_name": editor_name,
+        },
+    )
+    db.add(entry)
+    db.flush()
+
+    old_rows = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.service_id == "post_revision",
+            PostServiceEntry.host_key.like(f"post_rev:{db_post.id}:%"),
+        )
+        .order_by(PostServiceEntry.created_at.desc(), PostServiceEntry.id.desc())
+        .offset(20)
+        .all()
+    )
+    for old in old_rows:
+        db.delete(old)
+    db.commit()
+    return entry
+
+
+def list_post_revisions(db: Session, post_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+    """게시글 수정 이력 목록 조회"""
+    import re
+
+    safe_limit = max(1, min(20, limit))
+    rows = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.service_id == "post_revision",
+            PostServiceEntry.host_key.like(f"post_rev:{post_id}:%"),
+        )
+        .order_by(PostServiceEntry.created_at.desc(), PostServiceEntry.id.desc())
+        .limit(safe_limit)
+        .all()
+    )
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        data = r.payload_json if isinstance(r.payload_json, dict) else {}
+        plain = re.sub(r"<[^>]+>", " ", str(data.get("content") or "")).strip()
+        plain = re.sub(r"\s+", " ", plain)
+        out.append({
+            "id": r.id,
+            "reason": r.value_str or "UPDATE",
+            "title": data.get("title") or "",
+            "status": data.get("status") or "published",
+            "editor_name": data.get("editor_name") or "사용자",
+            "content_length": r.value_num or len(str(data.get("content") or "")),
+            "content_preview": plain[:140],
+            "content": data.get("content") or "",
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        })
+    return out
+
+
+def restore_post_revision(db: Session, db_post: Post, rev_id: int, actor: Optional[User] = None) -> Optional[Post]:
+    """특정 리비전으로 게시글 1클릭 롤백"""
+    rev = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.id == rev_id,
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.service_id == "post_revision",
+            PostServiceEntry.host_key.like(f"post_rev:{db_post.id}:%"),
+        )
+        .first()
+    )
+    if not rev:
+        return None
+    data = rev.payload_json if isinstance(rev.payload_json, dict) else {}
+    save_post_revision(db, db_post, actor=actor, reason=f"BEFORE_ROLLBACK(#{rev_id})")
+
+    db_post.title = data.get("title") or db_post.title
+    db_post.content = data.get("content") or ""
+    db_post.content_json = data.get("content_json")
+    if isinstance(data.get("extra_data"), dict):
+        db_post.extra_data = data["extra_data"]
+    if data.get("status"):
+        db_post.status = data["status"]
+    db_post.modify_date = datetime.now()
+    db.commit()
+    db.refresh(db_post)
+    return db_post
+
+
+def duplicate_post(db: Session, db_post: Post, user_id: int) -> Post:
+    """기존 게시글을 임시저장(draft) 복사본으로 1클릭 복제"""
+    new_seq = _allocate_next_board_seq(db, db_post.board_id)
+    copy_extra = dict(db_post.extra_data or {})
+    copy_extra.pop("is_pinned", None)
+    copy_extra.pop("push_on_create", None)
+    copy_extra.pop("pinned_comment_id", None)
+    copy_extra.pop("accepted_comment_id", None)
+
+    dup = Post(
+        board_id=db_post.board_id,
+        board_seq=new_seq,
+        user_id=user_id,
+        title=f"{db_post.title} (복사본)",
+        content=db_post.content or "",
+        content_json=db_post.content_json,
+        extra_data=copy_extra,
+        status="draft",
+        create_date=datetime.now(),
+    )
+    db.add(dup)
+    db.commit()
+    db.refresh(dup)
+    return dup
+
+
+def build_post_attachments_zip(db: Session, post: Post) -> tuple[bytes, int]:
+    """게시글 소속 첨부 미디어 파일 전체를 ZIP으로 일괄 패키징"""
+    import io
+    import os
+    import zipfile
+    from sqlalchemy import and_
+    from domain.media import media_service
+
+    html_ids = media_service.extract_media_asset_ids_from_html(post.content)
+    assets = (
+        db.query(MediaAsset)
+        .filter(
+            MediaAsset.is_deleted == False,
+            or_(
+                and_(MediaAsset.app_id == "board", MediaAsset.target_id == str(post.id)),
+                MediaAsset.id.in_(html_ids) if html_ids else False,
+            ),
+        )
+        .all()
+    )
+    buf = io.BytesIO()
+    count = 0
+    used_names: set[str] = set()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for asset in assets:
+            file_path = getattr(asset, "file_path", None) or getattr(asset, "storage_path", None)
+            if not file_path or not os.path.isfile(file_path):
+                continue
+            base_name = getattr(asset, "original_name", None) or os.path.basename(file_path) or f"file_{asset.id}"
+            arc_name = base_name
+            idx = 2
+            while arc_name in used_names:
+                stem, ext = os.path.splitext(base_name)
+                arc_name = f"{stem}_{idx}{ext}"
+                idx += 1
+            used_names.add(arc_name)
+            zf.write(file_path, arcname=arc_name)
+            count += 1
+    return buf.getvalue(), count
+
+
+def get_post_tracker(db: Session, post_id: int) -> Dict[str, Any]:
+    """게시글 이슈/처리 상태 트래커 조회"""
+    row = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.host_key == f"tracker:{post_id}",
+            PostServiceEntry.service_id == "status_tracker",
+        )
+        .first()
+    )
+    if not row:
+        return {"status": "OPEN", "assignee": "", "due_date": "", "memo": "", "updated_at": None, "updated_by": ""}
+    data = row.payload_json if isinstance(row.payload_json, dict) else {}
+    return {
+        "status": row.value_str or data.get("status") or "OPEN",
+        "assignee": data.get("assignee") or "",
+        "due_date": data.get("due_date") or "",
+        "memo": data.get("memo") or "",
+        "updated_by": data.get("updated_by") or "",
+        "updated_at": row.updated_at.isoformat() if row.updated_at else (row.created_at.isoformat() if row.created_at else None),
+    }
+
+
+def upsert_post_tracker(
+    db: Session,
+    post: Post,
+    actor: User,
+    status_val: str,
+    assignee: str = "",
+    due_date: str = "",
+    memo: str = "",
+) -> Dict[str, Any]:
+    """게시글 이슈/처리 상태 트래커 저장"""
+    allowed = {"OPEN", "IN_PROGRESS", "DONE", "HOLD"}
+    clean_status = status_val.strip().upper()
+    if clean_status not in allowed:
+        clean_status = "OPEN"
+
+    actor_name = (actor.real_name or actor.username) if actor else "관리자"
+    row = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.host_key == f"tracker:{post.id}",
+            PostServiceEntry.service_id == "status_tracker",
+        )
+        .first()
+    )
+    payload = {
+        "status": clean_status,
+        "assignee": assignee.strip()[:80],
+        "due_date": due_date.strip()[:20],
+        "memo": memo.strip()[:500],
+        "updated_by": actor_name,
+    }
+    if row:
+        row.value_str = clean_status
+        row.payload_json = payload
+        row.updated_at = datetime.now()
+    else:
+        row = PostServiceEntry(
+            host_type="board",
+            host_key=f"tracker:{post.id}",
+            post_id=post.id,
+            service_id="status_tracker",
+            user_id=0,
+            value_str=clean_status,
+            payload_json=payload,
+        )
+        db.add(row)
+    db.commit()
+    return get_post_tracker(db, post.id)
+
+
+def get_post_related_links(db: Session, post_id: int) -> List[Dict[str, str]]:
+    """게시글 연관 링크 목록 조회"""
+    row = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.host_key == f"related:{post_id}",
+            PostServiceEntry.service_id == "related_links",
+        )
+        .first()
+    )
+    if not row or not isinstance(row.payload_json, dict):
+        return []
+    links = row.payload_json.get("links")
+    return links if isinstance(links, list) else []
+
+
+def upsert_post_related_links(db: Session, post: Post, links: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """게시글 연관 링크 목록 저장"""
+    cleaned = []
+    for item in links[:20]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()[:120]
+        url = str(item.get("url") or "").strip()[:400]
+        note = str(item.get("note") or "").strip()[:160]
+        if title and url:
+            cleaned.append({"title": title, "url": url, "note": note})
+
+    row = (
+        db.query(PostServiceEntry)
+        .filter(
+            PostServiceEntry.host_type == "board",
+            PostServiceEntry.host_key == f"related:{post.id}",
+            PostServiceEntry.service_id == "related_links",
+        )
+        .first()
+    )
+    if row:
+        row.payload_json = {"links": cleaned}
+        row.updated_at = datetime.now()
+    else:
+        row = PostServiceEntry(
+            host_type="board",
+            host_key=f"related:{post.id}",
+            post_id=post.id,
+            service_id="related_links",
+            user_id=0,
+            value_str="links",
+            payload_json={"links": cleaned},
+        )
+        db.add(row)
+    db.commit()
+    return cleaned

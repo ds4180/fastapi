@@ -75,6 +75,10 @@ def _load_board_app_data(
 
     category = request.query_params.get("category", "")
     status_filter = request.query_params.get("status_filter", "")
+    unread_only = request.query_params.get("unread_only", "").lower() in ("1", "true", "yes")
+    mine_only = request.query_params.get("mine_only", "").lower() in ("1", "true", "yes")
+    date_from = request.query_params.get("date_from", "")
+    date_to = request.query_params.get("date_to", "")
     total, posts = board_crud.get_post_list(
         db,
         board_id=board.id,
@@ -86,6 +90,10 @@ def _load_board_app_data(
         category=category,
         use_pin=board_crud.is_board_pin_enabled(board.options),
         status_filter=status_filter,
+        unread_only=unread_only,
+        mine_only=mine_only,
+        date_from=date_from,
+        date_to=date_to,
     )
     result["instance"] = {"posts": posts, "total": total}
     result["bindings"] = resolve_board_services(db, board, user=current_user)
