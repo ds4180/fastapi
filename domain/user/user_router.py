@@ -46,6 +46,7 @@ from core.deps import (
     RankChecker,
     check_rank,
     check_root,
+    require_app_permission,
     check_permission,
     require_app_permission,
 )
@@ -209,9 +210,9 @@ def create_user(user_create: user_schema.UserCreate, db: Session = Depends(get_d
 @router.get("/sessions", response_model=List[user_schema.UserSessionResponse])
 def session_list(
     db: Session = Depends(get_db),
-    current_user: User = Depends(check_rank(4))
+    current_user: User = Depends(require_app_permission("observability", action="read"))
 ):
-    """관리자 전용(Rank 4): 최근 접속한 사용자들의 세션 및 접속 기기/IP 목록을 조회합니다."""
+    """관제 권한(observability read) 보유자 전용: 최근 접속 세션 목록을 조회합니다."""
     return user_crud.get_session_list(db)
 
 
@@ -222,9 +223,9 @@ def session_list(
 def kick_user_session(
     target_session_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(check_rank(4))
+    current_user: User = Depends(require_app_permission("observability", action="write"))
 ):
-    """관리자 전용(Rank 4): 특정 사용자의 세션을 강제로 만료(추방)시킵니다."""
+    """관제 쓰기 권한(observability write) 보유자 전용: 특정 사용자의 세션을 강제로 만료(추방)시킵니다."""
     result = user_crud.kick_session(db, session_id=target_session_id)
     if result:
         # 📜 [감사로그]: 관리자에 의한 세션 강제 추방 (SECURITY 로그)

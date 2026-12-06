@@ -5,7 +5,7 @@ from database import get_db
 from models import BoardConfig, Post, User
 from domain.v1.board import board_schema, board_crud
 from core.deps import get_current_user, get_current_user_optional
-from core.permission import can_access_board, get_user_rank
+from core.permission import can_access_app_by_id, can_access_board
 from core.view_counter import should_count_view
 from typing import List, Optional
 
@@ -42,7 +42,7 @@ def get_board_posts(
     
     # 기능 활성화 체크 (List)
     if not board.options.get("use_list", True):
-        if get_user_rank(current_user) < 4:
+        if not can_access_app_by_id(db, current_user, "board", action="write"):
             raise HTTPException(status_code=403, detail="이 게시판은 목록 조회가 비활성화되어 있습니다.")
         
     total, posts = board_crud.get_post_list(
@@ -82,7 +82,7 @@ def get_post_detail(
     
     # 2. 상세 보기 비활성화 및 게시물 메타(비밀글/예약/만료/그룹) 체크
     if not post.board.options.get("use_view", True):
-        if get_user_rank(current_user) < 4:
+        if not can_access_app_by_id(db, current_user, "board", action="write"):
             raise HTTPException(status_code=403, detail="이 게시판은 상세 보기가 비활성화되어 있습니다.")
 
     if not board_crud.can_view_post(post, current_user, post.board, db=db):
@@ -128,7 +128,7 @@ def post_create(
         raise HTTPException(status_code=403, detail="이 게시판은 글쓰기가 허용되지 않습니다.")
 
     if not board.options.get("use_write", True):
-        if get_user_rank(current_user) < 4:
+        if not can_access_app_by_id(db, current_user, "board", action="write"):
             raise HTTPException(status_code=403, detail="이 게시판은 글 작성이 비활성화되어 있습니다.")
         
     # 3. 메타데이터 권한 필터링 및 생성 실행

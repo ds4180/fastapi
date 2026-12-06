@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from database import get_db
 from core.deps import get_current_user, require_app_permission
-from core.permission import ROOT_RANK, can_access_app, get_user_rank
+from core.permission import can_access_app_by_id
 from core.audit import safe_log_audit
 from models import AppRegistry, SurveyCampaign, SurveyResponse, User
 
@@ -33,13 +33,8 @@ check_survey_write = require_app_permission("survey", action="write")
 
 
 def _is_survey_admin(user: User, db: Session, action: str = "read") -> bool:
-    """AppRegistry('survey') 4단계 거버넌스 기반 설문 관리자 권한 판별 (랭크 하드코딩 제거)"""
-    if get_user_rank(user) == ROOT_RANK:
-        return True
-    app_meta = db.query(AppRegistry).filter(AppRegistry.app_id == "survey").first()
-    if not app_meta:
-        return get_user_rank(user) >= 4
-    return can_access_app(user, app_meta, action=action)
+    """AppRegistry('survey') 4단계 거버넌스 기반 설문 관리자 권한 판별 (Fail-Closed SSOT)"""
+    return can_access_app_by_id(db, user, "survey", action=action)
 
 
 def _ensure_survey_readable(

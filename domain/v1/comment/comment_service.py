@@ -43,9 +43,14 @@ def _ensure_post_viewable(db: Session, post: Post, current_user: Optional[User])
             )
 
 
-def _ensure_comment_owner_or_admin(db_comment: Comment, current_user: User, action_label: str) -> None:
-    user_rank = current_user.rank() if callable(current_user.rank) else current_user.rank
-    if db_comment.user_id != current_user.id and user_rank < 4:
+def _ensure_comment_owner_or_admin(
+    db: Session, db_comment: Comment, current_user: User, action_label: str
+) -> None:
+    if db_comment.user_id == current_user.id:
+        return
+    from core.permission import can_access_app_by_id
+
+    if not can_access_app_by_id(db, current_user, "board", action="write"):
         raise HTTPException(status_code=403, detail=f"{action_label} 권한이 없습니다.")
 
 
@@ -131,7 +136,7 @@ def update_post_comment(
     db_comment = _get_comment_or_404(db, comment_id)
     if db_comment.post:
         enforce_post_service_permission(db, db_comment.post, current_user, "comment", action="write")
-    _ensure_comment_owner_or_admin(db_comment, current_user, "수정")
+    _ensure_comment_owner_or_admin(db, db_comment, current_user, "수정")
     return comment_crud.update_comment(db, db_comment=db_comment, comment_in=comment_in)
 
 
@@ -139,6 +144,6 @@ def delete_post_comment(db: Session, comment_id: int, current_user: User) -> dic
     db_comment = _get_comment_or_404(db, comment_id)
     if db_comment.post:
         enforce_post_service_permission(db, db_comment.post, current_user, "comment", action="write")
-    _ensure_comment_owner_or_admin(db_comment, current_user, "삭제")
+    _ensure_comment_owner_or_admin(db, db_comment, current_user, "삭제")
     comment_crud.delete_comment(db, db_comment=db_comment)
     return {"message": "success"}

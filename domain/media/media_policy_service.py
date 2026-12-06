@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Tuple
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from core.permission import ROOT_RANK, can_access_app, get_user_rank
+from core.permission import ROOT_RANK, can_access_app_by_id, get_user_rank
 from domain.media import media_config as config
 from models import AppRegistry, MediaAsset, SystemConfig, User
 
@@ -225,15 +225,8 @@ def get_thumb_specs_from_settings(settings: Dict[str, Any]) -> Dict[str, Dict[st
 
 
 def check_is_media_admin(user: User, db: Session, action: str = "read") -> bool:
-    """AppRegistry('media') 4단계 거버넌스 기반 미디어 관리자 권한 판별 (하드코딩 랭크 제거)"""
-    if get_user_rank(user) == ROOT_RANK:
-        return True
-    app_meta = db.query(AppRegistry).filter(AppRegistry.app_id == "media").first()
-    if not app_meta:
-        app_meta = db.query(AppRegistry).filter(AppRegistry.app_id == "admin_media").first()
-    if not app_meta:
-        return get_user_rank(user) >= 4
-    return can_access_app(user, app_meta, action=action)
+    """AppRegistry('media') 4단계 거버넌스 기반 미디어 관리자 권한 판별 (Fail-Closed SSOT)"""
+    return can_access_app_by_id(db, user, "media", action=action)
 
 
 def _normalize_clean_sub_path(sub_path: str) -> str:

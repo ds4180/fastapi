@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from core.audit import safe_log_audit
 from core.deps import require_app_permission
-from core.permission import ROOT_RANK, can_access_app, get_user_rank
+from core.permission import can_access_app_by_id
 from database import get_db
 from domain.system.task_admin_service import (
     cancel_or_delete_task_by_id,
@@ -45,12 +45,7 @@ check_task_write = require_app_permission("tasks", action="write")
 
 
 def _can_write_tasks(user: User, db: Session) -> bool:
-    if get_user_rank(user) == ROOT_RANK:
-        return True
-    app_meta = db.query(AppRegistry).filter(AppRegistry.app_id == "tasks").first()
-    if not app_meta:
-        return get_user_rank(user) >= 8
-    return can_access_app(user, app_meta, action="write")
+    return can_access_app_by_id(db, user, "tasks", action="write")
 
 
 @router.get("/settings")

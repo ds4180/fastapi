@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.audit import safe_log_audit
-from core.deps import get_current_user, get_current_user_optional
+from core.deps import get_current_user_optional, require_app_permission
 from database import get_db
 from domain.system.widget_policy_service import (
     create_custom_widget,
@@ -28,14 +28,9 @@ from models import User
 router = APIRouter()
 
 
-def require_root_l9(current_user: User = Depends(get_current_user)) -> User:
-    """Lv.9(ROOT) 전용 엄격 인가 가드 (읽기/쓰기 모두 L9만 허용)"""
-    if current_user.rank() < 9:
-        raise HTTPException(
-            status_code=403,
-            detail="위젯 레지스트리 관리는 최고 관리자(Lv.9)만 접근할 수 있습니다.",
-        )
-    return current_user
+require_widgets_read = require_app_permission("widgets", action="read")
+require_widgets_write = require_app_permission("widgets", action="write")
+require_root_l9 = require_widgets_write  # 하위 호환 별칭 (AppRegistry 'widgets' 4단계 거버넌스 연동)
 
 
 class WidgetCreatePayload(BaseModel):
@@ -80,7 +75,7 @@ def get_widgets_runtime_api(
 @router.get("/widgets")
 def list_widgets_admin_api(
     db: Session = Depends(get_db),
-    admin: User = Depends(require_root_l9),
+    admin: User = Depends(require_widgets_read),
 ):
     """[Lv.9 전용] 전체 위젯 레지스트리 카탈로그 및 정책 조회"""
     widgets = get_widget_policies(db)

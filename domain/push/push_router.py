@@ -90,18 +90,12 @@ def unsubscribe_push_notification(
 @router.post("/send-all", status_code=status.HTTP_200_OK)
 def send_all_push_notifications(
     db: Session = Depends(get_db),
-    # Assuming only admin can send to all, requiring authentication
-    current_user: User = Depends(get_current_user) 
+    current_user: User = Depends(check_push_write),
 ):
     """
     등록된 모든 가입자에게 푸시 알림을 보냅니다.
-    - 데이터베이스에서 모든 활성 푸시 구독 정보를 조회합니다.
-    - 푸시 알림 라이브러리(예: pywebpush)를 사용하여 알림을 발송합니다.
+    - AppRegistry('pushs', action='write') 4단계 권한(allow/deny/min_write_rank/Kill-Switch) 적용
     """
-    # Add admin check for 'send-all'
-    if current_user.rank() < 4: # Assuming rank 4 is admin
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="관리자 권한이 필요합니다.")
-        
     result = push_service.send_to_all_subscribers(db)
     safe_log_audit(
         db=db,

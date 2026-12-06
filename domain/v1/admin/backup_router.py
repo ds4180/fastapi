@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 import xlsxwriter
 
 from database import get_db, Base
-from core.deps import get_current_user
+from core.deps import require_app_permission
 from core.audit import safe_log_audit
 from models import (
     AppRegistry,
@@ -42,11 +42,9 @@ from models import (
 router = APIRouter(prefix="/v1/admin/backup", tags=["Admin Backup"])
 
 
-def require_backup_admin(current_user: User = Depends(get_current_user)) -> User:
-    rank = current_user.rank() if callable(getattr(current_user, "rank", None)) else 0
-    if rank < 4:
-        raise HTTPException(status_code=403, detail="백업 관리 권한이 없습니다. (Rank 4 이상)")
-    return current_user
+require_backup_read = require_app_permission("backup", action="read")
+require_backup_write = require_app_permission("backup", action="write")
+require_backup_admin = require_backup_read  # 하위 호환 별칭
 
 
 # 앱별 매핑 테이블 및 허용 필드 메타데이터 (민감 컬럼 제외)
@@ -606,7 +604,7 @@ def list_backup_print_logs(
 def create_backup_print_log(
     payload: PrintLogCreateReq,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_backup_admin),
+    admin: User = Depends(require_backup_write),
 ):
     row = BackupPrintLog(
         app_id=payload.app_id,
@@ -644,7 +642,7 @@ def create_backup_print_log(
 def delete_backup_print_log(
     log_id: int,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_backup_admin),
+    admin: User = Depends(require_backup_write),
 ):
     """저장된 출력 이력(체크포인트)을 삭제합니다."""
     row = db.query(BackupPrintLog).filter(BackupPrintLog.id == log_id).first()

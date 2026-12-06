@@ -215,6 +215,36 @@ def can_access_app(user: Optional[User], app_obj: Any, action: str = "read", op:
     )
 
 
+def can_access_app_by_id(
+    db: Any,
+    user: Optional[User],
+    app_id: str,
+    action: str = "read",
+    op: str = ">=",
+) -> bool:
+    """
+    [AppRegistry app_id 기반 단일 진실 원천(SSOT) 권한 판별 헬퍼 (Fail-Closed)]
+    - 각 라우터에 중복 작성되던 `_can_write_*` + 하드코딩 fallback(>= 4 / >= 8)을 대체합니다.
+    - root(9)는 항상 허용하며, 앱이 DB에 없거나 비활성(is_active=False)이면 Fail-Closed(False)로 차단합니다.
+    """
+    if not user:
+        return False
+    if get_user_rank(user) == ROOT_RANK:
+        return True
+    if db is None or not app_id:
+        return False
+
+    from models.system import AppRegistry
+
+    app_meta = db.query(AppRegistry).filter(AppRegistry.app_id == app_id).first()
+    if not app_meta and app_id in ("board", "boards"):
+        alt_id = "boards" if app_id == "board" else "board"
+        app_meta = db.query(AppRegistry).filter(AppRegistry.app_id == alt_id).first()
+    if not app_meta:
+        return False
+    return can_access_app(user, app_meta, action=action, op=op)
+
+
 def can_access_board(user: Optional[User], board_obj: Any, action: str = "read", op: str = ">=") -> bool:
     """
     [BoardConfig 객체 기반 4단계 권한 판별 헬퍼]
