@@ -61,6 +61,8 @@ def update_page(db: Session, db_page: Page, page_in: PageUpdate):
     old_content = db_page.content or ""
     old_slug = db_page.slug
     update_data = page_in.dict(exclude_unset=True)
+    if update_data.get("published_at") is None:
+        update_data.pop("published_at", None)
     for key, value in update_data.items():
         setattr(db_page, key, value)
     
