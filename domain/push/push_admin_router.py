@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 import models
 from database import get_db
 from core.deps import require_app_permission
-from domain.push.push_service import send_push_to_all
+from domain.push.push_service import enqueue_web_push
 from models import User
 
 router = APIRouter(tags=["Admin Push"])
@@ -80,15 +80,28 @@ def admin_send_push(
     db: Session = Depends(get_db),
     admin: User = Depends(check_push_admin_write),
 ):
-    """관리자가 커스텀 메시지를 전체 푸시 발송"""
+    """관리자가 커스텀 메시지를 WEB_PUSH 비동기 작업 큐에 등록하여 순차 발송"""
     title = payload.get("title", "공지사항")
     body = payload.get("body", "")
+    url = payload.get("url") or "/"
 
     if not body:
         raise HTTPException(status_code=400, detail="메시지 본문을 입력해주세요.")
 
-    result = send_push_to_all(title, body, db=db)
-    return {"message": "success", "sent_count": result.get("sent", 0)}
+    target_count = db.query(models.PushSubscription).count()
+    task_id = enqueue_web_push(
+        mode="all",
+        payload={"title": title, "body": body, "url": url},
+        db=db,
+        priority=1,
+    )
+    return {
+        "message": "queued",
+        "queued": True,
+        "task_id": task_id,
+        "target_count": target_count,
+        "sent_count": target_count,
+    }
 
 
 @router.delete("/push/subscriptions")

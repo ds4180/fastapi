@@ -96,15 +96,24 @@ def send_all_push_notifications(
     등록된 모든 가입자에게 푸시 알림을 보냅니다.
     - AppRegistry('pushs', action='write') 4단계 권한(allow/deny/min_write_rank/Kill-Switch) 적용
     """
-    result = push_service.send_to_all_subscribers(db)
+    task_id = push_service.enqueue_web_push(
+        mode="all",
+        payload={
+            "title": "새로운 알림!",
+            "body": "모든 구독자에게 보내는 테스트 메시지입니다.",
+            "url": "/",
+        },
+        db=db,
+        priority=1,
+    )
     safe_log_audit(
         db=db,
         app_id="pushs",
         log_type="CHANGE",
         action="PUSH_BROADCAST",
-        title=f"전체 푸시 알림 발송 ({result.get('sent', 0)}건)",
+        title=f"전체 푸시 알림 발송 예약 (작업 #{task_id})",
         user=current_user,
         resource_type="pushs",
-        message=f"관리자 '{current_user.username}'이(가) 전체 푸시 알림을 발송했습니다. (발송: {result.get('sent', 0)}건)",
+        message=f"관리자 '{current_user.username}'이(가) 전체 푸시 알림을 WEB_PUSH 큐(작업 #{task_id})에 등록했습니다.",
     )
-    return {"message": "Broadcast initiated", "sent": result.get("sent", 0)}
+    return {"message": "Broadcast queued", "queued": True, "task_id": task_id}
