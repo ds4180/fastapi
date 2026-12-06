@@ -391,11 +391,26 @@ def get_cached_task_settings(db: Session) -> Dict[str, Any]:
     return settings
 
 
+def _resolve_available_unique_key(db: Session, base_key: str, exclude_id: Optional[int] = None) -> str:
+    """system_tasks.unique_key 유니크 제약 충돌을 원천 차단하는 키 생성기"""
+    candidate = base_key
+    suffix = 0
+    while True:
+        q = db.query(SystemTask.id).filter(SystemTask.unique_key == candidate)
+        if exclude_id is not None:
+            q = q.filter(SystemTask.id != exclude_id)
+        if q.first() is None:
+            return candidate
+        suffix += 1
+        candidate = f"{base_key}:r{suffix}"
+
+
 def sync_core_schedules_to_db(db: Session, settings: Dict[str, Any]) -> None:
     """
     설정 탭에서 변경된 6대 핵심 스케줄러 사양(활성화 여부, Cron/Interval, 우선순위)을
     실제 system_tasks 테이블의 활성 정기 작업 레코드에 즉시 반영합니다.
-    (레거시 unique_key=None 반복 행도 흡수·정규화하여 중복 생성을 원천 방지)
+    (레거시 unique_key=None 반복 행도 흡수·정규화하고, CANCELLED 재활성화 시
+     unique_key 유니크 제약 충돌이 발생하지 않도록 안전하게 재사용·재발급합니다.)
     """
     from sqlalchemy import or_
     from domain.system.task_service import calculate_next_scheduled_at
@@ -418,8 +433,10 @@ def sync_core_schedules_to_db(db: Session, settings: Dict[str, Any]) -> None:
         target: Optional[SystemTask] = pending_tasks[0] if pending_tasks else None
 
         # 중복 PENDING 정기 행이 2개 이상이면 최신 대표 1건만 남기고 잉여 레코드 정리
-        for dup in pending_tasks[1:]:
-            db.delete(dup)
+        if len(pending_tasks) > 1:
+            for dup in pending_tasks[1:]:
+                db.delete(dup)
+            db.flush()
 
         if not item.get("enabled", True):
             if target:
@@ -434,6 +451,7 @@ def sync_core_schedules_to_db(db: Session, settings: Dict[str, Any]) -> None:
             )
             or now
         )
+        desired_key = f"{ukey_prefix}:{next_time.strftime('%Y%m%d%H%M%S')}"
 
         if target:
             changed = (
@@ -445,22 +463,54 @@ def sync_core_schedules_to_db(db: Session, settings: Dict[str, Any]) -> None:
             target.repeat_interval = item["repeat_interval"]
             target.priority = item["priority"]
             if not target.unique_key:
-                target.unique_key = f"{ukey_prefix}:{next_time.strftime('%Y%m%d%H%M%S')}"
+                target.unique_key = _resolve_available_unique_key(db, desired_key, exclude_id=target.id)
             if changed:
                 target.scheduled_at = next_time
         else:
-            # 취소되었거나 없는 경우 새로 PENDING 발행
+            # 1) 동일 unique_key(desired_key)가 이미 DB에 존재하는 경우 우선 확인
+            existing_by_key = (
+                db.query(SystemTask)
+                .filter(SystemTask.unique_key == desired_key)
+                .first()
+            )
+            if existing_by_key and existing_by_key.status == "CANCELLED":
+                existing_by_key.status = "PENDING"
+                existing_by_key.payload = item["payload"]
+                existing_by_key.cron_expression = item["cron_expression"]
+                existing_by_key.repeat_interval = item["repeat_interval"]
+                existing_by_key.priority = item["priority"]
+                existing_by_key.scheduled_at = next_time
+                existing_by_key.tags = item["tags"]
+                existing_by_key.retry_count = 0
+                existing_by_key.error_log = None
+                continue
+            if existing_by_key and existing_by_key.status in ("PENDING", "RUNNING"):
+                if existing_by_key.status == "PENDING":
+                    existing_by_key.cron_expression = item["cron_expression"]
+                    existing_by_key.repeat_interval = item["repeat_interval"]
+                    existing_by_key.priority = item["priority"]
+                    existing_by_key.scheduled_at = next_time
+                continue
+
+            # 2) 취소된 기존 스케줄 행이 있으면 새 키(충돌 회피)로 재활성화
             reusable = next((t for t in active_tasks if t.status == "CANCELLED"), None)
-            if reusable and reusable.unique_key == ukey_prefix:
+            safe_key = _resolve_available_unique_key(
+                db,
+                desired_key,
+                exclude_id=reusable.id if reusable else None,
+            )
+            if reusable:
                 reusable.status = "PENDING"
+                reusable.unique_key = safe_key
+                reusable.payload = item["payload"]
                 reusable.cron_expression = item["cron_expression"]
                 reusable.repeat_interval = item["repeat_interval"]
                 reusable.priority = item["priority"]
                 reusable.scheduled_at = next_time
+                reusable.tags = item["tags"]
                 reusable.retry_count = 0
                 reusable.error_log = None
             else:
-                new_key = f"{ukey_prefix}:{next_time.strftime('%Y%m%d%H%M%S')}"
                 db.add(
                     SystemTask(
                         task_type=item["task_type"],
@@ -469,7 +519,7 @@ def sync_core_schedules_to_db(db: Session, settings: Dict[str, Any]) -> None:
                         scheduled_at=next_time,
                         cron_expression=item["cron_expression"],
                         repeat_interval=item["repeat_interval"],
-                        unique_key=new_key,
+                        unique_key=safe_key,
                         tags=item["tags"],
                         max_retries=int(settings.get("default_max_retries", 3)),
                         timeout_sec=int(settings.get("default_timeout_sec", 300)),

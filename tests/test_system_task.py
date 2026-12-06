@@ -507,3 +507,75 @@ def test_handler_cancelled_status_is_preserved(db_session):
     refreshed = db_session.query(SystemTask).filter_by(id=task.id).first()
     assert refreshed.status == "CANCELLED"
     assert refreshed.result.get("reason") == "원본 파일 없음"
+
+
+def test_update_task_settings_toggle_schedule_without_unique_violation():
+    """핵심 스케줄을 OFF -> ON 토글 저장하거나 동일 unique_key 이력이 있어도 UniqueViolation 없이 저장되는지 검증"""
+    from models.system import SystemConfig
+    from domain.system.task_policy_service import get_task_settings, update_task_settings
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    for tbl in (SystemConfig.__table__, SystemTask.__table__):
+        tbl.create(engine)
+
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        # 1) 최초 저장 -> 모든 core_schedules PENDING 생성
+        cfg = get_task_settings(db)
+        _, saved1 = update_task_settings(db, cfg)
+
+        # 2) DYNAMIC_GROUP_REFRESH 비활성화 저장 -> CANCELLED 전환
+        cfg_off = dict(saved1)
+        cfg_off["core_schedules"] = [
+            {**s, "enabled": False} if s["task_type"] == "DYNAMIC_GROUP_REFRESH" else dict(s)
+            for s in saved1["core_schedules"]
+        ]
+        _, saved2 = update_task_settings(db, cfg_off)
+        dyn_row = (
+            db.query(SystemTask)
+            .filter(SystemTask.task_type == "DYNAMIC_GROUP_REFRESH")
+            .first()
+        )
+        assert dyn_row is not None
+        assert dyn_row.status == "CANCELLED"
+        old_key = dyn_row.unique_key
+
+        # 3) 다시 활성화 저장 -> 동일 unique_key(old_key) 충돌 없이 재활성화되어야 함
+        cfg_on = dict(saved2)
+        cfg_on["core_schedules"] = [
+            {**s, "enabled": True} if s["task_type"] == "DYNAMIC_GROUP_REFRESH" else dict(s)
+            for s in saved2["core_schedules"]
+        ]
+        update_task_settings(db, cfg_on)
+        dyn_pending = (
+            db.query(SystemTask)
+            .filter(
+                SystemTask.task_type == "DYNAMIC_GROUP_REFRESH",
+                SystemTask.status == "PENDING",
+            )
+            .all()
+        )
+        assert len(dyn_pending) == 1
+        assert dyn_pending[0].unique_key == old_key
+
+        # 4) 기존 행이 SUCCESS로 완료되어 unique_key를 점유한 상태에서 다시 저장해도 충돌 회피 키로 정상 생성
+        dyn_pending[0].status = "SUCCESS"
+        db.commit()
+        update_task_settings(db, cfg_on)
+        dyn_pending2 = (
+            db.query(SystemTask)
+            .filter(
+                SystemTask.task_type == "DYNAMIC_GROUP_REFRESH",
+                SystemTask.status == "PENDING",
+            )
+            .all()
+        )
+        assert len(dyn_pending2) == 1
+        assert dyn_pending2[0].unique_key != old_key
+    finally:
+        db.close()
