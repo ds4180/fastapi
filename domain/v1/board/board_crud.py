@@ -377,6 +377,33 @@ def create_post(db: Session, board_id: int, user_id: int, post_in: PostCreate):
 
     return db_post
 
+def get_board_by_slug(db: Session, slug: str) -> Optional[BoardConfig]:
+    """슬러그로 게시판 설정 조회"""
+    return db.query(BoardConfig).filter(BoardConfig.slug == slug).first()
+
+
+def increment_post_view_count(db: Session, post: Post) -> Post:
+    """게시물 조회수 원자적 1 증가"""
+    db.query(Post).filter(Post.id == post.id).update({Post.view_count: Post.view_count + 1})
+    db.commit()
+    db.refresh(post)
+    return post
+
+
+def get_latest_published_post(db: Session, board_id: int) -> Optional[Post]:
+    """특정 게시판의 최신 발행 게시물 1건 조회"""
+    return (
+        db.query(Post)
+        .filter(
+            Post.board_id == board_id,
+            Post.status == "published",
+            Post.is_deleted == False,
+        )
+        .order_by(Post.create_date.desc())
+        .first()
+    )
+
+
 def get_post_detail(db: Session, post_id: int):
     """게시물 상세 조회"""
     return db.query(Post).filter(Post.id == post_id, Post.is_deleted == False).first()

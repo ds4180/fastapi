@@ -1,13 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
 from database import get_db
-from models import BoardConfig, Post, User
+from models import User
 from domain.v1.board import board_schema, board_crud
 from core.deps import get_current_user, get_current_user_optional
 from core.permission import can_access_app_by_id, can_access_board
 from core.view_counter import should_count_view
-from typing import List, Optional
+from typing import Optional
 
 router = APIRouter(
     prefix="/v1/board",
@@ -29,7 +28,7 @@ def get_board_posts(
     current_user: Optional[User] = Depends(get_current_user_optional)
 ):
     """게시판 목록 조회 (4단계 권한 체크 + 페이징 + 검색)"""
-    board = db.query(BoardConfig).filter(BoardConfig.slug == slug).first()
+    board = board_crud.get_board_by_slug(db, slug)
     if not board:
         raise HTTPException(status_code=404, detail="존재하지 않는 게시판입니다.")
     
@@ -90,9 +89,7 @@ def get_post_detail(
 
     # 3. 조회수 증가 (Redis 24시간 TTL 중복 방지 + 원자적 증가)
     if count_view and should_count_view("post", post.id, request, current_user):
-        db.query(Post).filter(Post.id == post.id).update({Post.view_count: Post.view_count + 1})
-        db.commit()
-        db.refresh(post)
+        board_crud.increment_post_view_count(db, post)
     
     # 4. 읽음 처리 (통합 원장 post_service_entry 단일화 - 동시 요청 중복 INSERT 방어)
     if current_user:
@@ -112,7 +109,7 @@ def post_create(
 ):
     """게시물 생성 (4단계 권한 체크 + 에디터 타입 검증)"""
     # 1. 게시판 설정 조회
-    board = db.query(BoardConfig).filter(BoardConfig.slug == slug).first()
+    board = board_crud.get_board_by_slug(db, slug)
     if not board:
         raise HTTPException(status_code=404, detail="게시판을 찾을 수 없습니다.")
 
@@ -246,7 +243,7 @@ def get_landing_info(
     current_user: Optional[User] = Depends(get_current_user_optional)
 ):
     """랜딩 페이지 정보"""
-    landing_config = db.query(BoardConfig).filter(BoardConfig.slug == "landing").first()
+    landing_config = board_crud.get_board_by_slug(db, "landing")
     if not landing_config:
         return {"message": "landing config not found"}
 
@@ -256,10 +253,6 @@ def get_landing_info(
             detail="랜딩 게시판 열람 권한이 없습니다."
         )
 
-    landing_post = db.query(Post).filter(
-        Post.board_id == landing_config.id,
-        Post.status == "published",
-        Post.is_deleted == False
-    ).order_by(Post.create_date.desc()).first()
+    landing_post = board_crud.get_latest_published_post(db, landing_config.id)
 
     return {"config": landing_config, "post": landing_post, "message": "success"}

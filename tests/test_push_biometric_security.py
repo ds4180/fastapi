@@ -10,7 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from domain.push import push_router, push_service
-from domain.v1.biometric import biometric_router
+from domain.v1.biometric import biometric_service
 
 
 def test_webpush_enforces_timeout_and_push_routes_are_sync(monkeypatch):
@@ -40,11 +40,11 @@ def test_biometric_origin_whitelist_and_atomic_getdel(monkeypatch):
     """허용되지 않은 WebAuthn Origin 차단(400) 및 Redis getdel 원자 소비 검증"""
     bad_req = SimpleNamespace(headers={"origin": "https://evil.attacker.com"}, url=SimpleNamespace(scheme="https", netloc="evil.attacker.com"))
     with pytest.raises(HTTPException) as exc:
-        biometric_router._resolve_rp_and_origin(bad_req)
+        biometric_service.resolve_rp_and_origin(bad_req)
     assert exc.value.status_code == 400
 
     ok_req = SimpleNamespace(headers={"origin": "https://www.jeju.live"}, url=SimpleNamespace(scheme="https", netloc="www.jeju.live"))
-    rp_id, origin = biometric_router._resolve_rp_and_origin(ok_req)
+    rp_id, origin = biometric_service.resolve_rp_and_origin(ok_req)
     assert rp_id == "jeju.live"
     assert origin == "https://www.jeju.live"
 
@@ -56,9 +56,9 @@ def test_biometric_origin_whitelist_and_atomic_getdel(monkeypatch):
             called["getdel"] += 1
             return "AQID" if called["getdel"] == 1 else None
 
-    monkeypatch.setattr(biometric_router, "_get_redis", lambda: FakeRedis())
-    first = biometric_router._pop_challenge("auth", 99)
-    second = biometric_router._pop_challenge("auth", 99)
+    monkeypatch.setattr(biometric_service, "rd", FakeRedis())
+    first = biometric_service.pop_challenge("auth", 99)
+    second = biometric_service.pop_challenge("auth", 99)
     assert first == b"\x01\x02\x03"
     assert second is None
     assert called["getdel"] == 2
