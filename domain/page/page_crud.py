@@ -26,7 +26,9 @@ def get_page_by_slug(db: Session, slug: str):
     return db.query(Page).filter(Page.slug == slug, Page.is_deleted == False).first()
 
 def create_page(db: Session, page_in: PageCreate):
-    """신규 페이지 생성"""
+    """신규 페이지 생성 + 소속 PROTECTED 미디어 바인딩"""
+    from domain.media import media_service
+
     db_page = Page(
         slug=page_in.slug,
         title=page_in.title,
@@ -40,25 +42,54 @@ def create_page(db: Session, page_in: PageCreate):
         redirect_url=page_in.redirect_url
     )
     db.add(db_page)
+    db.flush()
+    media_service.sync_document_media_on_save(
+        db=db,
+        app_id="page",
+        primary_target_id=db_page.slug,
+        new_content=db_page.content,
+        old_content=None,
+    )
     db.commit()
     db.refresh(db_page)
     return db_page
 
 def update_page(db: Session, db_page: Page, page_in: PageUpdate):
-    """기존 페이지 수정"""
+    """기존 페이지 수정 + 본문에서 제거된 소속 미디어 레코드·파일 즉시 정리"""
+    from domain.media import media_service
+
+    old_content = db_page.content or ""
+    old_slug = db_page.slug
     update_data = page_in.dict(exclude_unset=True)
     for key, value in update_data.items():
         setattr(db_page, key, value)
     
     db_page.updated_at = datetime.now()
+    if "content" in update_data or "slug" in update_data:
+        media_service.sync_document_media_on_save(
+            db=db,
+            app_id="page",
+            primary_target_id=db_page.slug,
+            new_content=db_page.content,
+            old_content=old_content,
+            extra_target_ids=[str(db_page.id), old_slug],
+        )
     db.commit()
     db.refresh(db_page)
     return db_page
 
 def delete_page(db: Session, db_page: Page):
-    """페이지 삭제 (Soft Delete 정책 반영)"""
+    """페이지 삭제 (Soft Delete + 소속 미디어 레코드·파일 일괄 정리)"""
+    from domain.media import media_service
+
     db_page.is_deleted = True
     db_page.delete_date = datetime.now()
+    media_service.delete_document_media(
+        db=db,
+        app_id="page",
+        target_ids=[db_page.slug, str(db_page.id)],
+        content=db_page.content,
+    )
     db.commit()
 
 def increment_view_count(db: Session, db_page: Page):

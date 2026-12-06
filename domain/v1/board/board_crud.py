@@ -355,7 +355,9 @@ def create_post(db: Session, board_id: int, user_id: int, post_in: PostCreate):
     db.commit()
     db.refresh(db_post)
 
-    # ⚠️ 업로드된 미디어 자산 연동 (MediaAsset.target_id 업데이트)
+    # ⚠️ 업로드된 미디어 자산 연동 (MediaAsset.target_id 업데이트 + 본문 참조 자산 바인딩)
+    from domain.media import media_service
+
     if post_in.media_ids:
         db.query(MediaAsset).filter(
             MediaAsset.id.in_(post_in.media_ids),
@@ -364,7 +366,14 @@ def create_post(db: Session, board_id: int, user_id: int, post_in: PostCreate):
             "app_id": "board",
             "target_id": str(db_post.id)
         }, synchronize_session=False)
-        db.commit()
+    media_service.sync_document_media_on_save(
+        db=db,
+        app_id="board",
+        primary_target_id=str(db_post.id),
+        new_content=db_post.content,
+        old_content=None,
+    )
+    db.commit()
 
     return db_post
 
@@ -373,7 +382,10 @@ def get_post_detail(db: Session, post_id: int):
     return db.query(Post).filter(Post.id == post_id, Post.is_deleted == False).first()
 
 def update_post(db: Session, db_post: Post, post_in: PostUpdate):
-    """게시물 수정 (MediaAsset 연동 포함)"""
+    """게시물 수정 (MediaAsset 연동 + 본문에서 제거된 소속 미디어 즉시 정리)"""
+    from domain.media import media_service
+
+    old_content = db_post.content or ""
     update_data = post_in.dict(exclude_unset=True)
     media_ids = update_data.pop("media_ids", None)
 
@@ -392,24 +404,32 @@ def update_post(db: Session, db_post: Post, post_in: PostUpdate):
             "target_id": str(db_post.id)
         }, synchronize_session=False)
 
+    if "content" in update_data:
+        media_service.sync_document_media_on_save(
+            db=db,
+            app_id="board",
+            primary_target_id=str(db_post.id),
+            new_content=db_post.content,
+            old_content=old_content,
+        )
+
     db.commit()
     db.refresh(db_post)
     return db_post
 
 def delete_post(db: Session, db_post: Post):
-    """게시물 삭제 (Soft Delete + 게시물 및 소속 댓글의 MediaAsset 소프트 삭제 및 격리 큐 예약)"""
+    """게시물 삭제 (Soft Delete + 게시물 및 소속 댓글의 MediaAsset 일괄 정리)"""
     from domain.media import media_service
 
     db_post.is_deleted = True
     db_post.delete_date = datetime.now()
 
-    linked_assets = db.query(MediaAsset).filter(
-        MediaAsset.app_id == "board",
-        MediaAsset.target_id == str(db_post.id),
-        MediaAsset.is_deleted == False
-    ).all()
-    for asset in linked_assets:
-        media_service.delete_asset(db, asset.id)
+    media_service.delete_document_media(
+        db=db,
+        app_id="board",
+        target_ids=[str(db_post.id)],
+        content=db_post.content,
+    )
 
     comment_ids = [
         str(cid) for (cid,) in db.query(Comment.id).filter(Comment.post_id == db_post.id).all()

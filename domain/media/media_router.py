@@ -16,7 +16,7 @@ from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from core.audit import safe_log_audit
-from core.deps import require_app_permission
+from core.deps import get_current_user_optional, require_app_permission
 from database import get_db
 from domain.media import media_service
 from domain.media.media_explorer_service import (
@@ -64,9 +64,9 @@ def media_secure_serve(
     size: Optional[str] = None,
     download: bool = False,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: Optional[User] = Depends(get_current_user_optional),
 ):
-    """보안 Tier 미디어 서빙 — 동적 정책 권한 검증 후 Nginx X-Accel-Redirect 전달"""
+    """보안 Tier 미디어 서빙 — 문서 권한 및 동적 정책 검증 후 Nginx X-Accel-Redirect 전달"""
     asset = (
         db.query(MediaAsset)
         .filter(MediaAsset.id == asset_id, MediaAsset.is_deleted == False)
@@ -219,19 +219,40 @@ def media_publish(
         access_level=target_tier,
         sub_path=req.sub_path,
     )
-    safe_log_audit(
-        db=db,
-        app_id="media",
-        log_type="CHANGE",
-        action="PUBLISH",
-        title="미디어 자산 서비스 배포 (Publish)",
-        user=current_user,
-        severity="INFO",
-        resource_type="media_asset",
-        resource_id=str(req.asset_ids),
-        message=f"개인 자산 {len(published)}건을 [{target_tier}] 영역으로 배포 복사했습니다.",
-    )
-    return published
+    # safe_log_audit 내부 db.commit() 시 SQLAlchemy ORM 객체가 expire되어
+    # jsonable_encoder가 빈 객체 [{}]를 반환하는 치명적 버그를 방지하기 위해 사전에 직렬화합니다.
+    serialized = [
+        {
+            "id": p.id,
+            "user_id": p.user_id,
+            "app_id": p.app_id,
+            "target_id": p.target_id,
+            "access_level": p.access_level,
+            "category": p.category,
+            "file_path": p.file_path,
+            "thumbnail_path": p.thumbnail_path,
+            "original_name": p.original_name,
+            "file_size": p.file_size,
+            "mime_type": p.mime_type,
+            "meta_info": p.meta_info or {},
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+        }
+        for p in published
+    ]
+    if serialized:
+        safe_log_audit(
+            db=db,
+            app_id="media",
+            log_type="CHANGE",
+            action="PUBLISH",
+            title="미디어 자산 서비스 배포 (Publish)",
+            user=current_user,
+            severity="INFO",
+            resource_type="media_asset",
+            resource_id=str([item["id"] for item in serialized]),
+            message=f"개인 자산 {len(serialized)}건을 [{target_tier}] 영역으로 배포 복사했습니다.",
+        )
+    return serialized
 
 
 @router.get("/admin/list")

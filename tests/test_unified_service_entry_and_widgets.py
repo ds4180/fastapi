@@ -355,3 +355,163 @@ def test_l3_admin_dashboard_access_with_delegated_app(db_session):
 
     l2_menus = filter_menu_tree(root_menus, l2_user, db_session, bypass_auth=False)
     assert l2_menus == []
+
+
+def test_protected_media_inherits_document_permissions(db_session):
+    from domain.media.media_policy_service import can_user_read_asset
+    from models import MediaAsset
+
+    u1 = _create_user(db_session, "staff_l1", rank=1)
+    u2 = _create_user(db_session, "staff_l2", rank=2)
+    u7 = _create_user(db_session, "exec_l7", rank=7)
+
+    pub_page = Page(
+        slug="public-notice",
+        title="공개 안내",
+        content="<p>공개</p>",
+        content_json={},
+        status="PUBLISHED",
+        is_active=True,
+        min_rank=0,
+        allow_groups=[],
+        deny_groups=[],
+    )
+    exec_page = Page(
+        slug="exec-secret",
+        title="임원 전용",
+        content="<p>기밀</p>",
+        content_json={},
+        status="PUBLISHED",
+        is_active=True,
+        min_rank=7,
+        allow_groups=[],
+        deny_groups=[],
+    )
+    db_session.add_all([pub_page, exec_page])
+    db_session.flush()
+
+    asset_pub = MediaAsset(
+        user_id=u7.id,
+        app_id="page",
+        target_id="public-notice",
+        access_level="PROTECTED",
+        category="image",
+        file_path="PROTECTED/PAGES/public-notice/IMG_1.JPG",
+        original_name="a.jpg",
+        file_size=100,
+        mime_type="image/jpeg",
+    )
+    asset_exec = MediaAsset(
+        user_id=u7.id,
+        app_id="page",
+        target_id="exec-secret",
+        access_level="PROTECTED",
+        category="image",
+        file_path="PROTECTED/PAGES/exec-secret/IMG_2.JPG",
+        original_name="b.jpg",
+        file_size=100,
+        mime_type="image/jpeg",
+    )
+    db_session.add_all([asset_pub, asset_exec])
+    db_session.commit()
+
+    # 1) min_rank=0 문서에 소속된 PROTECTED 자산: 비로그인(None) 및 Lv.1도 열람 가능
+    assert can_user_read_asset(None, asset_pub, db_session) is True
+    assert can_user_read_asset(u1, asset_pub, db_session) is True
+
+    # 2) min_rank=7 문서에 소속된 PROTECTED 자산: Lv.2 차단, Lv.7 허용
+    assert can_user_read_asset(u2, asset_exec, db_session) is False
+    assert can_user_read_asset(u7, asset_exec, db_session) is True
+
+
+def test_document_media_lifecycle_create_update_delete(db_session):
+    from domain.page import page_crud
+    from domain.page.page_schema import PageCreate, PageUpdate
+    from models import MediaAsset
+
+    u = _create_user(db_session, "doc_owner", rank=9)
+
+    a_keep = MediaAsset(
+        user_id=u.id,
+        app_id="page",
+        target_id=None,
+        access_level="PROTECTED",
+        category="image",
+        file_path="PROTECTED/PAGES/lifecycle-doc/IMG_keep.JPG",
+        original_name="keep.jpg",
+        file_size=100,
+        mime_type="image/jpeg",
+    )
+    a_remove = MediaAsset(
+        user_id=u.id,
+        app_id="page",
+        target_id=None,
+        access_level="PROTECTED",
+        category="image",
+        file_path="PROTECTED/PAGES/lifecycle-doc/IMG_remove.JPG",
+        original_name="remove.jpg",
+        file_size=100,
+        mime_type="image/jpeg",
+    )
+    a_private = MediaAsset(
+        user_id=u.id,
+        app_id="personal_vault",
+        target_id=None,
+        access_level="PRIVATE",
+        category="image",
+        file_path="PRIVATE/USERS/1/IMG_priv.JPG",
+        original_name="priv.jpg",
+        file_size=100,
+        mime_type="image/jpeg",
+    )
+    db_session.add_all([a_keep, a_remove, a_private])
+    db_session.commit()
+
+    # 1) 문서 생성: 본문에 포함된 PROTECTED 자산 target_id가 페이지 slug로 바인딩됨
+    from datetime import datetime
+
+    pg = page_crud.create_page(
+        db_session,
+        PageCreate(
+            slug="lifecycle-doc",
+            title="생명주기 테스트",
+            content=f'<img src="/api/media/serve/{a_keep.id}"><img src="/api/media/serve/{a_remove.id}">',
+            content_json={},
+            status="PUBLISHED",
+            min_rank=0,
+            published_at=datetime.now(),
+        ),
+    )
+    db_session.refresh(a_keep)
+    db_session.refresh(a_remove)
+    assert a_keep.target_id == "lifecycle-doc"
+    assert a_remove.target_id == "lifecycle-doc"
+
+    # 2) 문서 수정: a_remove를 본문에서 제거 -> a_remove 즉시 격리, a_keep 및 PRIVATE 유지
+    page_crud.update_page(
+        db_session,
+        pg,
+        PageUpdate(
+            id=pg.id,
+            slug="lifecycle-doc",
+            title="생명주기 테스트 수정",
+            content=f'<img src="/api/media/serve/{a_keep.id}">',
+            content_json={},
+            status="PUBLISHED",
+            min_rank=0,
+            published_at=datetime.now(),
+        ),
+    )
+    db_session.refresh(a_keep)
+    db_session.refresh(a_remove)
+    db_session.refresh(a_private)
+    assert a_remove.is_deleted is True
+    assert a_keep.is_deleted is False
+    assert a_private.is_deleted is False
+
+    # 3) 문서 삭제: 남아 있던 a_keep도 일괄 격리, PRIVATE 원본은 보존
+    page_crud.delete_page(db_session, pg)
+    db_session.refresh(a_keep)
+    db_session.refresh(a_private)
+    assert a_keep.is_deleted is True
+    assert a_private.is_deleted is False

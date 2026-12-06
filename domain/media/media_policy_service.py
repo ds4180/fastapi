@@ -11,11 +11,17 @@ from __future__ import annotations
 
 import os
 import posixpath
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from core.permission import ROOT_RANK, can_access_app_by_id, get_user_rank
+from core.permission import (
+    ROOT_RANK,
+    can_access_app_by_id,
+    can_access_board,
+    can_access_page,
+    get_user_rank,
+)
 from domain.media import media_config as config
 from models import AppRegistry, MediaAsset, SystemConfig, User
 
@@ -257,27 +263,91 @@ def is_shared_office_path(tier: str, sub_path: str) -> bool:
     return clean == "GLOBAL/OFFICE" or clean.startswith("GLOBAL/OFFICE/")
 
 
+def _resolve_protected_document_permission(
+    user: Optional[User],
+    asset: MediaAsset,
+    db: Session,
+) -> Optional[bool]:
+    """
+    PROTECTED 자산이 특정 문서(Page / Board / Post)에 소속된 경우,
+    고정 랭크(protected_min_rank) 대신 해당 문서의 4단계 권한(root/deny/allow/min_rank)을 그대로 추종합니다.
+    연결된 문서를 찾을 수 없으면 None을 반환하여 기본 정책으로 폴백합니다.
+    """
+    app_id = (asset.app_id or "").lower()
+    target_id = (str(asset.target_id).strip() if asset.target_id is not None else "")
+    rel_path = (asset.file_path or "").replace("\\", "/")
+
+    if app_id == "page" or "/PAGES/" in rel_path.upper():
+        from models import Page
+
+        page_obj = None
+        if target_id:
+            if target_id.isdigit():
+                page_obj = db.query(Page).filter(Page.id == int(target_id), Page.is_deleted == False).first()
+            if not page_obj:
+                page_obj = db.query(Page).filter(Page.slug == target_id, Page.is_deleted == False).first()
+        if not page_obj:
+            parts = rel_path.split("/")
+            for idx, part in enumerate(parts):
+                if part.upper() == "PAGES" and idx + 1 < len(parts):
+                    slug_candidate = parts[idx + 1]
+                    page_obj = db.query(Page).filter(Page.slug == slug_candidate, Page.is_deleted == False).first()
+                    break
+        if page_obj is not None:
+            return can_access_page(user, page_obj, action="read")
+
+    if app_id in ("board", "boards") or "/BOARDS/" in rel_path.upper():
+        from models import BoardConfig, Post
+
+        if target_id and target_id.isdigit():
+            post_obj = db.query(Post).filter(Post.id == int(target_id)).first()
+            if post_obj and post_obj.board:
+                if not can_access_board(user, post_obj.board, action="read"):
+                    return False
+                from domain.v1.board import board_crud
+
+                return board_crud.can_view_post(post_obj, user, post_obj.board, db=db)
+
+        board_obj = None
+        if target_id and not target_id.isdigit():
+            board_obj = db.query(BoardConfig).filter(BoardConfig.slug == target_id).first()
+        if not board_obj:
+            parts = rel_path.split("/")
+            for idx, part in enumerate(parts):
+                if part.upper() == "BOARDS" and idx + 1 < len(parts):
+                    slug_candidate = parts[idx + 1]
+                    board_obj = db.query(BoardConfig).filter(BoardConfig.slug == slug_candidate).first()
+                    break
+        if board_obj is not None:
+            return can_access_board(user, board_obj, action="read")
+
+    return None
+
+
 def can_user_read_asset(
-    user: User,
+    user: Optional[User],
     asset: MediaAsset,
     db: Session,
     settings: Dict[str, Any] | None = None,
 ) -> bool:
-    """미디어 자산 단일 열람/서빙/ZIP 포함 권한을 동적 정책 기준으로 판별합니다."""
-    if check_is_media_admin(user, db, action="read"):
+    """미디어 자산 단일 열람/서빙/ZIP 포함 권한을 문서 권한 및 동적 정책 기준으로 판별합니다."""
+    if user and check_is_media_admin(user, db, action="read"):
         return True
     cfg = settings or get_media_settings(db)
     lvl = (asset.access_level or "PUBLIC").upper()
-    user_rank = get_user_rank(user)
+    user_rank = get_user_rank(user) if user else 0
 
     if lvl == "PUBLIC":
         return True
     if lvl == "PRIVATE":
-        return asset.user_id == user.id
+        return bool(user and asset.user_id == user.id)
     if lvl == "PROTECTED":
-        return user_rank >= int(cfg.get("protected_min_rank", 2))
+        doc_perm = _resolve_protected_document_permission(user, asset, db)
+        if doc_perm is not None:
+            return doc_perm
+        return bool(user) and user_rank >= int(cfg.get("protected_min_rank", 2))
     if lvl == "SYSTEM":
-        return user_rank >= int(cfg.get("system_serve_min_rank", 2))
+        return bool(user) and user_rank >= int(cfg.get("system_serve_min_rank", 2))
     return False
 
 
