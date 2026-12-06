@@ -311,6 +311,7 @@ def update_alert(db: Session, db_alert: Alert, alert_update: AlertUpdate, admin_
     """
     diff_payload = []
     update_data = alert_update.model_dump(exclude_unset=True)
+    send_web_push = bool(update_data.pop("send_web_push", False))
     for key, value in update_data.items():
         old_val = getattr(db_alert, key, None)
         if str(old_val) != str(value):
@@ -319,7 +320,59 @@ def update_alert(db: Session, db_alert: Alert, alert_update: AlertUpdate, admin_
     db.commit()
     db.refresh(db_alert)
 
-    if diff_payload and admin_user:
+    if send_web_push:
+        try:
+            from core.notify import resolve_target_user_ids
+            from domain.alert.alert_service import format_alert_inbox_title, get_alert_settings
+            from domain.push.push_service import enqueue_web_push
+
+            alert_settings = get_alert_settings(db)
+            push_title = format_alert_inbox_title(
+                db_alert.message,
+                db_alert.category or "NOTICE",
+                alert_settings,
+            )
+            target_uids = []
+            if db_alert.target_users:
+                for tok in str(db_alert.target_users).split(","):
+                    tok = tok.strip()
+                    if tok.isdigit():
+                        target_uids.append(int(tok))
+
+            resolved_uids = resolve_target_user_ids(
+                db,
+                target_user_ids=target_uids if target_uids else None,
+                target_groups=[db_alert.target_group] if db_alert.target_group else None,
+            )
+            push_url = db_alert.redirect_url or "/"
+            push_priority = 1 if (db_alert.level or 1) >= 4 else 2
+            if resolved_uids:
+                enqueue_web_push(
+                    mode="users",
+                    payload={
+                        "user_ids": list(resolved_uids),
+                        "title": push_title,
+                        "body": db_alert.message,
+                        "url": push_url,
+                    },
+                    db=db,
+                    priority=push_priority,
+                )
+            elif not target_uids and not db_alert.target_group:
+                enqueue_web_push(
+                    mode="all",
+                    payload={
+                        "title": push_title,
+                        "body": db_alert.message,
+                        "url": push_url,
+                    },
+                    db=db,
+                    priority=push_priority,
+                )
+        except Exception:
+            pass
+
+    if (diff_payload or send_web_push) and admin_user:
         safe_log_audit(
             db=db,
             app_id="alerts",
@@ -330,9 +383,16 @@ def update_alert(db: Session, db_alert: Alert, alert_update: AlertUpdate, admin_
             user=admin_user,
             resource_type="alert",
             resource_id=str(db_alert.id),
-            message=f"알림 #{db_alert.id}의 {len(diff_payload)}개 필드가 수정되었습니다.",
+            message=(
+                f"알림 #{db_alert.id}의 {len(diff_payload)}개 필드가 수정되었습니다."
+                + (" (웹 푸시 재발송 큐 등록)" if send_web_push else "")
+            ),
             diff_payload=diff_payload,
-            metadata={"alert_id": db_alert.id, "changes": [d["field"] for d in diff_payload]}
+            metadata={
+                "alert_id": db_alert.id,
+                "changes": [d["field"] for d in diff_payload],
+                "send_web_push": send_web_push,
+            },
         )
 
     return db_alert

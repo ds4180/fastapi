@@ -109,6 +109,7 @@ from domain.v1.custom.blackbox import router as blackbox_router # [블랙박스 
 from domain.v1.custom.survey import router as survey_router, admin_router as survey_admin_router # [현장 조사·설문 라우터]
 from domain.v1.dispatch import dispatch_router # [차량 배차 설정·리소스·자동고지 라우터]
 from domain.v1.biometric import router as biometric_router # [생체 인증 / Passkey 통합 라우터]
+from domain.v1.qr.qr_token_router import router as qr_token_router # [단기 시한부/일회용 QR 토큰 라우터]
 from domain.v1.schedule import router as schedule_router # [통합 일정 관리 라우터]
 from domain.v1.comment import comment_router
 from domain.v1.reaction import reaction_router
@@ -367,6 +368,7 @@ app.include_router(survey_admin_router) # [현장 조사·설문 관리자 라�
 app.include_router(dispatch_router.admin_router) # [차량 배차 관리자 설정·리소스 라우터]
 app.include_router(dispatch_router.custom_router) # [차량 배차 사용자 예고 설정 라우터]
 app.include_router(biometric_router) # [생체 인증 / Passkey 통합 라우터]
+app.include_router(qr_token_router) # [단기 시한부/일회용 QR 토큰 라우터]
 app.include_router(schedule_router) # [통합 일정 관리 라우터]
 app.include_router(comment_router.router)
 app.include_router(reaction_router.router)

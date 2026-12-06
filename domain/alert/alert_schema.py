@@ -63,6 +63,7 @@ class AlertUpdate(BaseModel):
     confirm_text: Optional[str] = None
     reset_sec: Optional[int] = None
     is_active: Optional[bool] = None
+    send_web_push: Optional[bool] = False
 
 class AlertList(BaseModel):
     """

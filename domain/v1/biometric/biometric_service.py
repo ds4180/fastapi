@@ -10,6 +10,7 @@
 from datetime import datetime
 import json
 import os
+import secrets
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -386,11 +387,19 @@ def verify_authentication_credential(
     )
     db.commit()
 
+    # 🛡️ 단기 QR + 지문 2중 승인 연동용 60초 1회용 생체 증명 토큰 발급 (Redis)
+    biometric_proof = secrets.token_urlsafe(18)
+    try:
+        rd.setex(f"biometric:proof:{user.id}", 60, biometric_proof)
+    except Exception:
+        biometric_proof = ""
+
     return {
         "verified": True,
         "device_name": passkey.device_name,
         "sign_count": passkey.sign_count,
         "credential_id": passkey.credential_id,
+        "biometric_proof": biometric_proof,
     }
 
 
