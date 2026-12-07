@@ -294,15 +294,15 @@ def export_board_csv(
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_current_user_optional),
 ):
-    """게시판 목록 엑셀(CSV UTF-8 BOM) 내보내기"""
+    """게시판 목록 엑셀(CSV UTF-8 BOM) 내보내기 (게시판 관리자 전용)"""
     from fastapi.responses import Response
     from urllib.parse import quote
 
     board = board_crud.get_board_by_slug(db, slug)
     if not board:
         raise HTTPException(status_code=404, detail="게시판을 찾을 수 없습니다.")
-    if not can_access_board(current_user, board, action="read"):
-        raise HTTPException(status_code=403, detail="이 게시판 목록을 내보낼 권한이 없습니다.")
+    if not current_user or not board_crud.is_board_admin(current_user, board, db=db):
+        raise HTTPException(status_code=403, detail="게시판 관리자만 CSV 목록을 내보낼 수 있습니다.")
 
     csv_bytes = board_crud.export_posts_csv(
         db=db,
