@@ -1229,6 +1229,8 @@ def get_all_boards_unread_posts(
             "board_name": b.name,
             "board_seq": p.board_seq,
             "title": p.title,
+            "content": p.content or "",
+            "summary_line": str(extra.get("summary_line") or "").strip(),
             "category": extra.get("category") or "",
             "require_read_receipt": bool(extra.get("require_read_receipt")),
             "is_pinned": is_post_effectively_pinned(p),
