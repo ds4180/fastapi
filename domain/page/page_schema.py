@@ -1,6 +1,6 @@
 from pydantic import BaseModel, field_validator
 from datetime import datetime
-from typing import Optional, Any
+from typing import Optional, Any, List
 
 class PageBase(BaseModel):
     slug: str
@@ -58,9 +58,16 @@ class PageUpdate(PageBase):
 
 class PageResponse(PageBase):
     id: int
+    allow_groups: List[str] = []
+    deny_groups: List[str] = []
     view_count: int
     created_at: datetime
     updated_at: datetime
+
+    @field_validator('allow_groups', 'deny_groups', mode='before')
+    @classmethod
+    def default_groups_list(cls, v):
+        return v if isinstance(v, list) else []
 
     class Config:
         from_attributes = True
@@ -74,12 +81,19 @@ class PageSimpleResponse(BaseModel):
     status: str
     is_active: bool = True
     min_rank: int = 0
+    allow_groups: List[str] = []
+    deny_groups: List[str] = []
     redirect_url: Optional[str] = None
     view_count: int = 0
     published_at: datetime
     expired_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+    @field_validator('allow_groups', 'deny_groups', mode='before')
+    @classmethod
+    def default_groups_list(cls, v):
+        return v if isinstance(v, list) else []
 
     class Config:
         from_attributes = True

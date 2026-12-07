@@ -36,6 +36,18 @@ def _load_board_app_data(
     if not board:
         return result
 
+    is_root = bool(
+        current_user
+        and getattr(current_user, "profile", None)
+        and (current_user.profile.rank_level or 0) >= 9
+    )
+    if board.is_active is False and not is_root:
+        raise AccessDeniedError(
+            f"해당 게시판('{board.name}')은 현재 비활성화 상태입니다.",
+            resource="board",
+            resource_id=board.slug,
+        )
+
     if not can_access_board(current_user, board, action="read"):
         raise AccessDeniedError(
             f"해당 게시판('{board.name}')에 접근할 권한이 없습니다.",
@@ -118,6 +130,17 @@ def _load_page_app_data(
     page_slug = parts[0]
     page_obj = db.query(Page).filter(Page.slug == page_slug).first()
     if page_obj:
+        is_root = bool(
+            current_user
+            and getattr(current_user, "profile", None)
+            and (current_user.profile.rank_level or 0) >= 9
+        )
+        if page_obj.is_active is False and not is_root:
+            raise AccessDeniedError(
+                f"해당 페이지('{page_obj.title}')는 현재 비활성화 상태입니다.",
+                resource="page",
+                resource_id=page_obj.slug,
+            )
         if not can_access_page(current_user, page_obj, action="read"):
             raise AccessDeniedError(
                 f"해당 페이지('{page_obj.title}')에 접근할 권한이 없습니다.",

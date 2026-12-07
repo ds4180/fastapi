@@ -9,8 +9,14 @@ class BoardConfigSchema(BaseModel):
     description: Optional[str] = None
     layout_type: str
     items_per_page: int
+    service_instance_id: Optional[int] = None
+    service_app_ids: List[Any] = []
     fields_def: List[Any]
     options: Dict[str, Any]
+    min_read_rank: int = 0
+    min_write_rank: int = 2
+    allow_groups: Any = []
+    deny_groups: Any = []
     perm_read: Dict[str, Any]
     perm_write: Dict[str, Any]
     is_active: bool
