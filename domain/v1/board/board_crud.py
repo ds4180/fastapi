@@ -1127,6 +1127,7 @@ def _query_unread_posts_across_boards(
     date_from: str = "",
     date_to: str = "",
     keyword: str = "",
+    sort: str = "latest",
 ) -> List[tuple[Post, BoardConfig]]:
     """SQL WHERE + NOT EXISTS 기반 전체 게시판 미열람 글 조회"""
     if not boards:
@@ -1169,7 +1170,12 @@ def _query_unread_posts_across_boards(
             conds.append(Post.board_seq == int(kw_clean))
         query = query.outerjoin(User).filter(or_(*conds)).distinct()
 
-    candidates = query.order_by(Post.create_date.desc(), Post.id.desc()).all()
+    order_clauses = (
+        (Post.create_date.asc(), Post.id.asc())
+        if (sort or "").strip().lower() == "oldest"
+        else (Post.create_date.desc(), Post.id.desc())
+    )
+    candidates = query.order_by(*order_clauses).all()
     admin_rank = get_board_admin_rank(db)
     visible: List[tuple[Post, BoardConfig]] = []
     for p in candidates:
@@ -1188,13 +1194,14 @@ def get_all_boards_unread_posts(
     date_from: str = "",
     date_to: str = "",
     keyword: str = "",
+    sort: str = "latest",
     skip: int = 0,
     limit: int = 30,
 ) -> Dict[str, Any]:
     """전체(또는 선택) 게시판 통합 안 읽은 글 목록 및 게시판별 미열람 건수 조회"""
     all_boards = _get_accessible_boards(db, user, board_slug="")
     all_visible = _query_unread_posts_across_boards(
-        db, user, all_boards, date_from=date_from, date_to=date_to, keyword=keyword
+        db, user, all_boards, date_from=date_from, date_to=date_to, keyword=keyword, sort=sort
     )
 
     counts_by_slug: Dict[str, Dict[str, Any]] = {}

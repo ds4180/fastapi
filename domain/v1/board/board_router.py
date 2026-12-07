@@ -325,6 +325,7 @@ def get_all_unread_posts(
     date_from: str = "",
     date_to: str = "",
     keyword: str = "",
+    sort: str = "latest",
     page: int = 0,
     size: int = 30,
     db: Session = Depends(get_db),
@@ -338,6 +339,7 @@ def get_all_unread_posts(
         date_from=date_from,
         date_to=date_to,
         keyword=keyword,
+        sort=sort,
         skip=max(0, page) * max(1, min(size, 100)),
         limit=max(1, min(size, 100)),
     )
