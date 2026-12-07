@@ -322,16 +322,24 @@ def export_board_csv(
 @router.post("/mark-read-recent/{slug}")
 def mark_recent_posts_read(
     slug: str,
+    payload: Optional[dict] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """최근 90일 이내 미열람 게시글 일괄 읽음 처리"""
+    """지정 기간(또는 전체) 내 미열람 게시글 일괄 읽음 처리"""
     board = board_crud.get_board_by_slug(db, slug)
     if not board:
         raise HTTPException(status_code=404, detail="게시판을 찾을 수 없습니다.")
     if not can_access_board(current_user, board, action="read"):
         raise HTTPException(status_code=403, detail="이 게시판에 접근할 권한이 없습니다.")
-    return board_crud.mark_board_recent_posts_read(db=db, board=board, user=current_user)
+    body = payload if isinstance(payload, dict) else {}
+    return board_crud.mark_board_recent_posts_read(
+        db=db,
+        board=board,
+        user=current_user,
+        date_from=str(body.get("date_from") or ""),
+        date_to=str(body.get("date_to") or ""),
+    )
 
 
 @router.get("/post/{post_id}/revisions")

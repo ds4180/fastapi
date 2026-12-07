@@ -280,7 +280,6 @@ def get_post_list(
         user_read_all_ids = {int(pid) for (pid,) in r_rows if pid is not None}
 
     now_dt = datetime.now()
-    unread_cutoff = now_dt - timedelta(days=90)
     admin_rank = get_board_admin_rank(db)
     visible_posts: List[Post] = []
     for p in all_posts:
@@ -288,11 +287,8 @@ def get_post_list(
             continue
         if mine_only and user and p.user_id != user.id:
             continue
-        if unread_only and user:
-            if p.id in user_read_all_ids:
-                continue
-            if p.create_date and p.create_date < unread_cutoff:
-                continue
+        if unread_only and user and p.id in user_read_all_ids:
+            continue
         if df_dt and p.create_date and p.create_date < df_dt:
             continue
         if dt_dt and p.create_date and p.create_date > dt_dt:
@@ -1006,36 +1002,38 @@ def upsert_post_related_links(db: Session, post: Post, links: List[Dict[str, str
     return cleaned
 
 
-UNREAD_RECENT_DAYS = 90
-
-
 def mark_board_recent_posts_read(
     db: Session,
     board: BoardConfig,
     user: User,
-    days: int = UNREAD_RECENT_DAYS,
+    date_from: str = "",
+    date_to: str = "",
 ) -> Dict[str, int]:
-    """최근 N일(기본 90일) 이내 게시판 미열람 글 일괄 읽음 처리"""
+    """지정된 기간(없으면 전체) 내 게시판 미열람 글 일괄 읽음 처리"""
     now_dt = datetime.now()
     now_iso = now_dt.isoformat(timespec="seconds")
-    cutoff = now_dt - timedelta(days=days)
-    admin_rank = get_board_admin_rank(db)
+    df_dt = _parse_iso_dt(date_from)
+    dt_dt = _parse_iso_dt(date_to)
+    if dt_dt and len((date_to or "").strip()) == 10:
+        dt_dt = dt_dt.replace(hour=23, minute=59, second=59)
 
-    recent_posts = (
-        db.query(Post)
-        .filter(
-            Post.board_id == board.id,
-            Post.is_deleted == False,
-            Post.create_date >= cutoff,
-        )
-        .all()
+    admin_rank = get_board_admin_rank(db)
+    query = db.query(Post).filter(
+        Post.board_id == board.id,
+        Post.is_deleted == False,
     )
+    if df_dt:
+        query = query.filter(Post.create_date >= df_dt)
+    if dt_dt:
+        query = query.filter(Post.create_date <= dt_dt)
+
+    target_posts = query.all()
     viewable_ids = [
-        p.id for p in recent_posts
+        p.id for p in target_posts
         if can_view_post(p, user, board, db=db, admin_rank=admin_rank)
     ]
     if not viewable_ids:
-        return {"marked_count": 0, "days": days}
+        return {"marked_count": 0}
 
     existing_rows = (
         db.query(PostServiceEntry.post_id)
@@ -1063,7 +1061,7 @@ def mark_board_recent_posts_read(
                 payload_json={
                     "first_read_at": now_iso,
                     "last_read_at": now_iso,
-                    "batch_mark_days": days,
+                    "batch_mark": True,
                 },
                 created_at=now_dt,
                 updated_at=now_dt,
@@ -1071,4 +1069,4 @@ def mark_board_recent_posts_read(
         )
     if to_mark:
         db.commit()
-    return {"marked_count": len(to_mark), "days": days}
+    return {"marked_count": len(to_mark)}
