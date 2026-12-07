@@ -319,6 +319,47 @@ def export_board_csv(
     )
 
 
+@router.get("/unread/all")
+def get_all_unread_posts(
+    board_slug: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    keyword: str = "",
+    page: int = 0,
+    size: int = 30,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """전체 게시판 인스턴스 통합 안 읽은 글 목록 조회"""
+    return board_crud.get_all_boards_unread_posts(
+        db=db,
+        user=current_user,
+        board_slug=board_slug,
+        date_from=date_from,
+        date_to=date_to,
+        keyword=keyword,
+        skip=max(0, page) * max(1, min(size, 100)),
+        limit=max(1, min(size, 100)),
+    )
+
+
+@router.post("/unread/mark-read")
+def mark_all_unread_posts_read(
+    payload: Optional[dict] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """전체(또는 선택) 게시판의 미열람 글 일괄 읽음 처리"""
+    body = payload if isinstance(payload, dict) else {}
+    return board_crud.mark_all_boards_unread_read(
+        db=db,
+        user=current_user,
+        board_slug=str(body.get("board_slug") or ""),
+        date_from=str(body.get("date_from") or ""),
+        date_to=str(body.get("date_to") or ""),
+    )
+
+
 @router.post("/mark-read-recent/{slug}")
 def mark_recent_posts_read(
     slug: str,
