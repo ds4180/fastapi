@@ -73,8 +73,13 @@ class PageSimpleResponse(BaseModel):
     content_json: Optional[Any] = None # [v1.0.5] 본문 JSON 추가
     status: str
     is_active: bool = True
+    min_rank: int = 0
+    redirect_url: Optional[str] = None
     view_count: int = 0
     published_at: datetime
+    expired_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
