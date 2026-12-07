@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import or_, func, cast, String, text
+from sqlalchemy import and_, or_, exists, func, cast, String, text
 from models import AppRegistry, Post, BoardConfig, User, Comment, MediaAsset, PostServiceEntry
 from domain.v1.board.board_schema import PostCreate, PostUpdate
 from core.permission import get_user_rank
@@ -250,6 +250,46 @@ def get_post_list(
             conds.append(Post.board_seq == int(kw_clean))
         query = query.outerjoin(User).filter(or_(*conds)).distinct()
 
+    cat_filter = (category or "").strip()
+    st_filter = (status_filter or "").strip().lower()
+    df_dt = _parse_iso_dt(date_from)
+    dt_dt = _parse_iso_dt(date_to)
+    if dt_dt and len((date_to or "").strip()) == 10:
+        dt_dt = dt_dt.replace(hour=23, minute=59, second=59)
+
+    is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
+
+    # SQL 레벨 필터 푸시다운 (대량 게시글 조회 시 메모리·응답속도 최적화)
+    if mine_only and user:
+        query = query.filter(Post.user_id == user.id)
+
+    if df_dt:
+        query = query.filter(Post.create_date >= df_dt)
+    if dt_dt:
+        query = query.filter(Post.create_date <= dt_dt)
+
+    if unread_only and user:
+        read_exists = exists().where(
+            and_(
+                PostServiceEntry.post_id == Post.id,
+                PostServiceEntry.service_id == "read_receipt",
+                PostServiceEntry.user_id == user.id,
+            )
+        )
+        query = query.filter(~read_exists)
+
+    if st_filter == "draft":
+        query = query.filter(func.lower(func.coalesce(Post.status, "")) == "draft")
+    elif st_filter == "scheduled" and is_pg:
+        from sqlalchemy.dialects.postgresql import JSONB
+        pub_text = func.jsonb_extract_path_text(cast(Post.extra_data, JSONB), "publish_at")
+        query = query.filter(pub_text.isnot(None), func.btrim(pub_text) != "")
+
+    if cat_filter and cat_filter != "전체" and is_pg:
+        from sqlalchemy.dialects.postgresql import JSONB
+        cat_text = func.jsonb_extract_path_text(cast(Post.extra_data, JSONB), "category")
+        query = query.filter(func.btrim(func.coalesce(cat_text, "")) == cat_filter)
+
     if sort == "views":
         order_clause = Post.view_count.desc()
     elif sort == "oldest":
@@ -259,48 +299,17 @@ def get_post_list(
 
     all_posts = query.order_by(order_clause, Post.id.desc()).all()
 
-    cat_filter = (category or "").strip()
-    st_filter = (status_filter or "").strip().lower()
-    df_dt = _parse_iso_dt(date_from)
-    dt_dt = _parse_iso_dt(date_to)
-    if dt_dt and len((date_to or "").strip()) == 10:
-        dt_dt = dt_dt.replace(hour=23, minute=59, second=59)
-
-    user_read_all_ids: set[int] = set()
-    if unread_only and user:
-        r_rows = (
-            db.query(PostServiceEntry.post_id)
-            .filter(
-                PostServiceEntry.service_id == "read_receipt",
-                PostServiceEntry.user_id == user.id,
-                PostServiceEntry.post_id.isnot(None),
-            )
-            .all()
-        )
-        user_read_all_ids = {int(pid) for (pid,) in r_rows if pid is not None}
-
     now_dt = datetime.now()
     admin_rank = get_board_admin_rank(db)
     visible_posts: List[Post] = []
     for p in all_posts:
         if not can_view_post(p, user, board, db=db, admin_rank=admin_rank):
             continue
-        if mine_only and user and p.user_id != user.id:
-            continue
-        if unread_only and user and p.id in user_read_all_ids:
-            continue
-        if df_dt and p.create_date and p.create_date < df_dt:
-            continue
-        if dt_dt and p.create_date and p.create_date > dt_dt:
-            continue
         p_extra = p.extra_data if isinstance(p.extra_data, dict) else {}
-        if cat_filter and cat_filter != "전체":
+        if cat_filter and cat_filter != "전체" and not is_pg:
             if str(p_extra.get("category") or "").strip() != cat_filter:
                 continue
-        if st_filter == "draft":
-            if (p.status or "").strip().lower() != "draft":
-                continue
-        elif st_filter == "scheduled":
+        if st_filter == "scheduled":
             pub_dt = _parse_iso_dt(p_extra.get("publish_at"))
             if not pub_dt or pub_dt <= now_dt:
                 continue
@@ -656,36 +665,66 @@ def export_posts_csv(
         use_pin=is_board_pin_enabled(board.options),
     )
 
+    # 동적 커스텀 필드(fields_def) 컬럼 자동 추출
+    custom_fields: List[tuple[str, str]] = []
+    raw_fields_def = board.fields_def if isinstance(board.fields_def, list) else []
+    for fdef in raw_fields_def:
+        if not isinstance(fdef, dict):
+            continue
+        fkey = str(fdef.get("key") or "").strip()
+        if not fkey:
+            continue
+        flabel = str(fdef.get("label") or fkey).strip()
+        custom_fields.append((fkey, flabel))
+
+    def _fmt_custom_val(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, bool):
+            return "Y" if val else "N"
+        if isinstance(val, list):
+            return ", ".join(str(v) for v in val)
+        return str(val)
+
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["번호", "카테고리", "제목", "작성자", "고정공지", "조회수", "작성일", "상태"])
+    writer.writerow(
+        ["번호", "카테고리", "제목", "작성자", "고정공지", "조회수", "작성일", "상태"]
+        + [flabel for _, flabel in custom_fields]
+    )
     for p in posts:
         if isinstance(p, dict):
             extra = p.get("extra_data") if isinstance(p.get("extra_data"), dict) else {}
             create_dt = p.get("create_date")
             dt_str = create_dt.strftime("%Y-%m-%d %H:%M") if hasattr(create_dt, "strftime") else str(create_dt or "")
-            writer.writerow([
-                p.get("id"),
-                extra.get("category") or "",
-                p.get("title") or "",
-                p.get("user_name") or "",
-                "Y" if (p.get("is_pinned") or extra.get("is_pinned")) else "N",
-                p.get("view_count") or 0,
-                dt_str,
-                p.get("status") or "published",
-            ])
+            writer.writerow(
+                [
+                    p.get("board_seq") or p.get("id"),
+                    extra.get("category") or "",
+                    p.get("title") or "",
+                    p.get("user_name") or "",
+                    "Y" if (p.get("is_pinned") or extra.get("is_pinned")) else "N",
+                    p.get("view_count") or 0,
+                    dt_str,
+                    p.get("status") or "published",
+                ]
+                + [_fmt_custom_val(extra.get(fkey)) for fkey, _ in custom_fields]
+            )
         else:
             extra = p.extra_data if isinstance(p.extra_data, dict) else {}
-            writer.writerow([
-                p.id,
-                extra.get("category") or "",
-                p.title or "",
-                getattr(p, "user_name", None) or mask_post_author_name(p, current_user, board, db=db),
-                "Y" if is_post_effectively_pinned(p) else "N",
-                p.view_count or 0,
-                p.create_date.strftime("%Y-%m-%d %H:%M") if p.create_date else "",
-                p.status or "published",
-            ])
+            writer.writerow(
+                [
+                    p.board_seq or p.id,
+                    extra.get("category") or "",
+                    p.title or "",
+                    getattr(p, "user_name", None) or mask_post_author_name(p, current_user, board, db=db),
+                    "Y" if is_post_effectively_pinned(p) else "N",
+                    p.view_count or 0,
+                    p.create_date.strftime("%Y-%m-%d %H:%M") if p.create_date else "",
+                    p.status or "published",
+                ]
+                + [_fmt_custom_val(extra.get(fkey)) for fkey, _ in custom_fields]
+            )
 
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 

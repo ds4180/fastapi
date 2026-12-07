@@ -74,6 +74,19 @@ def delete_board_config(db: Session, board_id: int) -> dict:
     db_board = db.query(BoardConfig).filter(BoardConfig.id == board_id).first()
     if not db_board:
         raise HTTPException(status_code=404, detail="게시판 설정을 찾을 수 없습니다.")
+    active_post_count = (
+        db.query(Post)
+        .filter(Post.board_id == board_id, Post.is_deleted == False)
+        .count()
+    )
+    if active_post_count > 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"게시글이 {active_post_count}건 남아 있어 게시판을 삭제할 수 없습니다. "
+                "대신 '게시판 활성화'를 해제(비활성화)하거나 게시글을 먼저 정리해 주세요."
+            ),
+        )
     db.delete(db_board)
     db.commit()
     return {"message": "success"}

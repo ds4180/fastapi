@@ -237,15 +237,26 @@ def get_page_detail(
             detail=f"'{db_page.title}' 페이지 열람 권한이 없습니다.",
         )
 
-    if not db_page.is_active:
+    # 관리자 편집 진입(count_view=False) 시 DRAFT/비활성/예약 페이지도 열람 허용
+    is_page_editor = False
+    if not count_view and current_user is not None:
+        from core.permission import can_access_app
+        from models import AppRegistry
+        page_app = db.query(AppRegistry).filter(AppRegistry.app_id == "page").first()
+        is_page_editor = bool(
+            (getattr(current_user, "profile", None) and (current_user.profile.rank_level or 0) >= 9)
+            or (page_app and can_access_app(current_user, page_app, action="write"))
+        )
+
+    if not db_page.is_active and not is_page_editor:
         if db_page.redirect_url:
             raise HTTPException(status_code=307, detail={"redirect": db_page.redirect_url})
         raise HTTPException(status_code=403, detail="현재 비활성화된 페이지입니다.")
 
-    if db_page.status != "PUBLISHED":
+    if db_page.status != "PUBLISHED" and not is_page_editor:
         raise HTTPException(status_code=403, detail="아직 공개되지 않은 페이지입니다.")
 
-    if db_page.published_at > datetime.now():
+    if db_page.published_at > datetime.now() and not is_page_editor:
         raise HTTPException(status_code=403, detail="공개 예정인 페이지입니다.")
 
     if count_view and should_count_view("page", db_page.slug, request, current_user):
