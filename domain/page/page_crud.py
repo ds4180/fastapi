@@ -39,7 +39,8 @@ def create_page(db: Session, page_in: PageCreate):
         min_rank=page_in.min_rank,
         published_at=page_in.published_at,
         expired_at=page_in.expired_at,
-        redirect_url=page_in.redirect_url
+        redirect_url=page_in.redirect_url,
+        options=page_in.options or {},
     )
     db.add(db_page)
     db.flush()
@@ -63,6 +64,8 @@ def update_page(db: Session, db_page: Page, page_in: PageUpdate):
     update_data = page_in.dict(exclude_unset=True)
     if update_data.get("published_at") is None:
         update_data.pop("published_at", None)
+    if "options" in update_data and update_data["options"] is None:
+        update_data["options"] = {}
     for key, value in update_data.items():
         setattr(db_page, key, value)
     
@@ -247,8 +250,28 @@ def duplicate_page(db: Session, db_page: Page) -> Page:
         published_at=datetime.now(),
         expired_at=None,
         redirect_url=None,
+        options=dict(db_page.options) if isinstance(db_page.options, dict) else {},
     )
     db.add(copy_page)
     db.commit()
     db.refresh(copy_page)
     return copy_page
+
+
+def attach_footer_page(db: Session, db_page: Page) -> Page:
+    """options.footer_slug가 지정된 경우 해당 페이지를 footer_page 속성으로 첨부 (순환 참조 방지)"""
+    opts = db_page.options if isinstance(db_page.options, dict) else {}
+    footer_slug = str(opts.get("footer_slug") or "").strip()
+    footer_obj = None
+    if footer_slug and footer_slug != db_page.slug:
+        footer_obj = (
+            db.query(Page)
+            .filter(
+                Page.slug == footer_slug,
+                Page.is_deleted == False,
+                Page.is_active == True,
+            )
+            .first()
+        )
+    setattr(db_page, "footer_page", footer_obj)
+    return db_page

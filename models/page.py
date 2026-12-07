@@ -29,6 +29,7 @@ class Page(Base):
     allow_groups = Column(JSONType, default=list, nullable=False)  # 허용 그룹
     deny_groups = Column(JSONType, default=list, nullable=False)   # 차단 그룹 (Deny-Wins)
     redirect_url = Column(String, nullable=True)                  # 외부 리다이렉트 URL
+    options = Column(JSONType, default=dict, nullable=False)       # 푸터 연결(footer_slug) 및 커스텀 JSONB 속성
     
     is_deleted = Column(Boolean, default=False, nullable=False)    # 논리 삭제 플래그
     delete_date = Column(DateTime, nullable=True)

@@ -1,6 +1,6 @@
 from pydantic import BaseModel, field_validator
 from datetime import datetime
-from typing import Optional, Any, List
+from typing import Optional, Any, List, Dict
 
 class PageBase(BaseModel):
     slug: str
@@ -13,6 +13,12 @@ class PageBase(BaseModel):
     published_at: datetime
     expired_at: Optional[datetime] = None
     redirect_url: Optional[str] = None
+    options: Dict[str, Any] = {}
+
+    @field_validator('options', mode='before')
+    @classmethod
+    def default_options_dict(cls, v):
+        return v if isinstance(v, dict) else {}
 
     @field_validator('slug')
     @classmethod
@@ -55,11 +61,23 @@ class PageUpdate(PageBase):
     published_at: Optional[datetime] = None
     expired_at: Optional[datetime] = None
     redirect_url: Optional[str] = None
+    options: Optional[Dict[str, Any]] = None
+
+class PageFooterSnippet(BaseModel):
+    id: int
+    slug: str
+    title: str
+    content: Optional[str] = None
+    updated_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
 
 class PageResponse(PageBase):
     id: int
     allow_groups: List[str] = []
     deny_groups: List[str] = []
+    footer_page: Optional[PageFooterSnippet] = None
     view_count: int
     created_at: datetime
     updated_at: datetime
@@ -84,6 +102,7 @@ class PageSimpleResponse(BaseModel):
     allow_groups: List[str] = []
     deny_groups: List[str] = []
     redirect_url: Optional[str] = None
+    options: Dict[str, Any] = {}
     view_count: int = 0
     published_at: datetime
     expired_at: Optional[datetime] = None
@@ -94,6 +113,11 @@ class PageSimpleResponse(BaseModel):
     @classmethod
     def default_groups_list(cls, v):
         return v if isinstance(v, list) else []
+
+    @field_validator('options', mode='before')
+    @classmethod
+    def default_simple_options_dict(cls, v):
+        return v if isinstance(v, dict) else {}
 
     class Config:
         from_attributes = True

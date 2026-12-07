@@ -78,7 +78,7 @@ def admin_create_page(
         resource_type="page",
         resource_id=str(created.id),
     )
-    return created
+    return page_crud.attach_footer_page(db, created)
 
 
 @router.put("/admin/update", response_model=page_schema.PageResponse)
@@ -109,7 +109,7 @@ def admin_update_page(
         resource_type="page",
         resource_id=str(updated.id),
     )
-    return updated
+    return page_crud.attach_footer_page(db, updated)
 
 
 @router.delete("/admin/delete/{page_id}")
@@ -269,7 +269,7 @@ def get_page_detail(
             },
         )
 
-    return db_page
+    return page_crud.attach_footer_page(db, db_page)
 
 
 @router.get("/admin/viewers/{slug}")
