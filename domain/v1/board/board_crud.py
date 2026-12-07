@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, func, cast, String, text
 from models import AppRegistry, Post, BoardConfig, User, Comment, MediaAsset, PostServiceEntry
@@ -280,6 +280,7 @@ def get_post_list(
         user_read_all_ids = {int(pid) for (pid,) in r_rows if pid is not None}
 
     now_dt = datetime.now()
+    unread_cutoff = now_dt - timedelta(days=90)
     admin_rank = get_board_admin_rank(db)
     visible_posts: List[Post] = []
     for p in all_posts:
@@ -287,8 +288,11 @@ def get_post_list(
             continue
         if mine_only and user and p.user_id != user.id:
             continue
-        if unread_only and user and p.id in user_read_all_ids:
-            continue
+        if unread_only and user:
+            if p.id in user_read_all_ids:
+                continue
+            if p.create_date and p.create_date < unread_cutoff:
+                continue
         if df_dt and p.create_date and p.create_date < df_dt:
             continue
         if dt_dt and p.create_date and p.create_date > dt_dt:
@@ -1000,3 +1004,71 @@ def upsert_post_related_links(db: Session, post: Post, links: List[Dict[str, str
         db.add(row)
     db.commit()
     return cleaned
+
+
+UNREAD_RECENT_DAYS = 90
+
+
+def mark_board_recent_posts_read(
+    db: Session,
+    board: BoardConfig,
+    user: User,
+    days: int = UNREAD_RECENT_DAYS,
+) -> Dict[str, int]:
+    """최근 N일(기본 90일) 이내 게시판 미열람 글 일괄 읽음 처리"""
+    now_dt = datetime.now()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    cutoff = now_dt - timedelta(days=days)
+    admin_rank = get_board_admin_rank(db)
+
+    recent_posts = (
+        db.query(Post)
+        .filter(
+            Post.board_id == board.id,
+            Post.is_deleted == False,
+            Post.create_date >= cutoff,
+        )
+        .all()
+    )
+    viewable_ids = [
+        p.id for p in recent_posts
+        if can_view_post(p, user, board, db=db, admin_rank=admin_rank)
+    ]
+    if not viewable_ids:
+        return {"marked_count": 0, "days": days}
+
+    existing_rows = (
+        db.query(PostServiceEntry.post_id)
+        .filter(
+            PostServiceEntry.host_type == "post",
+            PostServiceEntry.service_id == "read_receipt",
+            PostServiceEntry.user_id == user.id,
+            PostServiceEntry.post_id.in_(viewable_ids),
+        )
+        .all()
+    )
+    already_read_ids = {int(pid) for (pid,) in existing_rows if pid is not None}
+    to_mark = [pid for pid in viewable_ids if pid not in already_read_ids]
+
+    for pid in to_mark:
+        db.add(
+            PostServiceEntry(
+                host_type="post",
+                host_key=str(pid),
+                post_id=pid,
+                service_id="read_receipt",
+                user_id=user.id,
+                value_str="READ",
+                value_num=1,
+                payload_json={
+                    "first_read_at": now_iso,
+                    "last_read_at": now_iso,
+                    "batch_mark_days": days,
+                },
+                created_at=now_dt,
+                updated_at=now_dt,
+            )
+        )
+    if to_mark:
+        db.commit()
+    return {"marked_count": len(to_mark), "days": days}
