@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr, field_validator, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, field_validator, Field
 from typing import List, Optional, Any, Dict
 from datetime import datetime, date
 
@@ -47,8 +47,7 @@ class MenuSchema(MenuBase):
     parent_id: Optional[int] = None
     app_instance_id: Optional[Union[int, str]] = None
     sub_menus: List['MenuSchema'] = []
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- 유저 관리 스키마 ---
 class UserProfileSchema(BaseModel):
@@ -59,8 +58,7 @@ class UserProfileSchema(BaseModel):
     employee_no: Optional[str] = None
     joined_date: Optional[date] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class UserAdminSchema(BaseModel):
     id: int
@@ -69,8 +67,7 @@ class UserAdminSchema(BaseModel):
     real_name: Optional[str] = None
     profile: Optional[UserProfileSchema] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class UserRankUpdate(BaseModel):
     rank_level: int = Field(..., ge=0, le=9, description="0~9 사이의 사용자 권한 랭크")
@@ -92,8 +89,7 @@ class SystemConfigSchema(BaseModel):
     description: Optional[str] = None
     updated_date: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class SystemConfigUpdate(BaseModel):
     value: Any
@@ -239,8 +235,7 @@ class AppRegistryUpdate(BaseModel):
 class AppRegistrySchema(AppRegistryBase):
     created_at: datetime
     updated_at: Optional[datetime] = None
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Service Registry 스키마 (서비스 대분류) ---
@@ -258,8 +253,7 @@ class ServiceRegistryUpdate(BaseModel):
     description: Optional[str] = None
 
 class ServiceRegistrySchema(ServiceRegistryBase):
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Service Engine 스키마 (실제 작동 엔진 버전) ---
@@ -283,8 +277,7 @@ class ServiceEngineUpdate(BaseModel):
 
 class ServiceEngineSchema(ServiceEngineBase):
     created_at: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Service App 스키마 (원자적 기능 단위) ---
@@ -305,8 +298,7 @@ class ServiceAppUpdate(BaseModel):
 class ServiceAppSchema(ServiceAppBase):
     id: int
     created_at: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Service Instance 스키마 (완성된 서비스 덩어리) ---
@@ -327,8 +319,7 @@ class ServiceInstanceUpdate(BaseModel):
 class ServiceInstanceSchema(ServiceInstanceBase):
     id: int
     created_at: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --- Frontend 전달용 Resolved Service Binding ---
@@ -347,13 +338,13 @@ class BoardSimpleSchema(BaseModel):
     id: int
     name: str
     slug: str
-    class Config: from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class PostSimpleAdminSchema(BaseModel):
     id: int
     title: str
     create_date: datetime
-    class Config: from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- BoardConfig 베이스 스키마 ---
 class BoardConfigBase(BaseModel):
@@ -395,8 +386,7 @@ class BoardConfigUpdate(BaseModel):
 class BoardConfigAdminSchema(BoardConfigBase):
     id: int
     create_date: datetime
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # --- System Task 스키마 ---
 class SystemTaskBase(BaseModel):
@@ -435,8 +425,7 @@ class SystemTaskSchema(SystemTaskBase):
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 # =====================================================================
 # 🚐 [v3.0.0] 노선 마스터 및 시간표 관리용 Pydantic 스키마
@@ -525,8 +514,7 @@ class DispatchRowResponse(BaseModel):
     is_inherited: bool = False
     is_tomorrow_inherited: bool = False
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class DispatchRowInput(BaseModel):
     """
@@ -586,7 +574,6 @@ class RouteSegmentSchema(RouteSegmentItem):
     route_name: str
     route_master_id: Optional[int] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 

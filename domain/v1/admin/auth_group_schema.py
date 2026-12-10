@@ -8,7 +8,7 @@
 
 from datetime import datetime
 from typing import Optional, List, Union, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # --------------------------------------------------------------------------
@@ -45,8 +45,7 @@ class GroupItemRes(BaseModel):
     allow_apps: List[str] = []
     deny_apps: List[str] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 # --------------------------------------------------------------------------
@@ -63,8 +62,7 @@ class UserGroupItemRes(BaseModel):
     primary_group: Optional[str]
     secondary_groups: List[str] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class UserPrimaryGroupReq(BaseModel):
@@ -99,8 +97,7 @@ class AppPermissionItemRes(BaseModel):
     allow_groups: Union[List[str], Dict[str, Any], Any] = Field(default_factory=list)
     deny_groups: Union[List[str], Dict[str, Any], Any] = Field(default_factory=list)
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class AppPermissionsUpdateReq(BaseModel):

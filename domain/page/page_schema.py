@@ -1,4 +1,4 @@
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 from datetime import datetime
 from typing import Optional, Any, List, Dict
 
@@ -70,8 +70,7 @@ class PageFooterSnippet(BaseModel):
     content: Optional[str] = None
     updated_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class PageResponse(PageBase):
     id: int
@@ -87,8 +86,7 @@ class PageResponse(PageBase):
     def default_groups_list(cls, v):
         return v if isinstance(v, list) else []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class PageSimpleResponse(BaseModel):
     id: int
@@ -119,5 +117,4 @@ class PageSimpleResponse(BaseModel):
     def default_simple_options_dict(cls, v):
         return v if isinstance(v, dict) else {}
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

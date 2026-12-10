@@ -46,7 +46,7 @@ def get_all_boards(db: Session) -> List[BoardConfig]:
 def create_board_config(db: Session, board_in: admin_schema.BoardConfigCreate) -> BoardConfig:
     if db.query(BoardConfig).filter(BoardConfig.slug == board_in.slug).first():
         raise HTTPException(status_code=400, detail="이미 존재하는 슬러그입니다.")
-    payload = board_in.dict()
+    payload = board_in.model_dump()
     payload["options"] = _ensure_default_board_options(payload.get("options"))
     db_board = BoardConfig(**payload)
     db.add(db_board)
@@ -63,7 +63,7 @@ def update_board_config(
     db_board = db.query(BoardConfig).filter(BoardConfig.id == board_id).first()
     if not db_board:
         raise HTTPException(status_code=404, detail="게시판 설정을 찾을 수 없습니다.")
-    for key, value in board_in.dict(exclude_unset=True).items():
+    for key, value in board_in.model_dump(exclude_unset=True).items():
         setattr(db_board, key, value)
     db.commit()
     db.refresh(db_board)

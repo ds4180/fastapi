@@ -1,4 +1,4 @@
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 import datetime
 from typing import List, Optional, Dict, Any
 from enum import Enum
@@ -40,8 +40,7 @@ class DayOffResponse(BaseModel):
     create_date: datetime.datetime
     user_id: int
     
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 class DayOffListResponse(BaseModel):
     total: int
