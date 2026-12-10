@@ -24,106 +24,22 @@ from models import MediaAsset, User
 logger = logging.getLogger("media_service")
 
 
-def safe_makedirs(path: str, mode: int = 0o775) -> None:
-    """모든 계층의 폴더 권한을 보장하며 디렉터리를 생성합니다."""
-    if not os.path.exists(path):
-        os.makedirs(path, mode=mode, exist_ok=True)
-        curr = path
-        root_path = os.path.abspath(config.MEDIA_ROOT)
-        while curr:
-            abs_curr = os.path.abspath(curr)
-            if len(abs_curr) <= len(root_path):
-                break
-            try:
-                os.chmod(abs_curr, mode)
-            except Exception:
-                break
-            curr = os.path.dirname(curr)
-
-
-def media_get_access_level(user: User, app_id: str, db: Optional[Session] = None) -> str:
-    """명시적 access_level 미전달 시 동적 설정(default_upload_tier_for_user)을 반환합니다."""
-    if db is not None:
-        settings = get_media_settings(db)
-        if check_is_media_admin(user, db, action="write"):
-            return "PUBLIC"
-        return str(settings.get("default_upload_tier_for_user", "PUBLIC")).upper()
-    return "PUBLIC"
-
-
-TEXT_UTF8_NORMALIZE_EXTENSIONS = {".txt", ".csv", ".md", ".log"}
-
-
-def normalize_text_bytes_to_utf8(content: bytes, file_ext_lower: str) -> bytes:
-    """
-    Windows ANSI(CP949/EUC-KR)로 저장된 텍스트(.txt/.csv/.md/.log) 업로드 시
-    UTF-8로 정규화하여 브라우저/PWA 미리보기 및 다운로드 시 한글 깨짐을 방지합니다.
-    """
-    if file_ext_lower not in TEXT_UTF8_NORMALIZE_EXTENSIONS or not content:
-        return content
-    try:
-        content.decode("utf-8")
-        return content
-    except UnicodeDecodeError:
-        try:
-            return content.decode("cp949").encode("utf-8")
-        except UnicodeDecodeError:
-            return content
-
-
-def classify_media_category(mime_type: str, file_ext_lower: str) -> str:
-    if (mime_type or "").startswith("image/"):
-        return config.MEDIA_CATEGORIES["IMAGE"]
-    if (mime_type or "").startswith("video/") or file_ext_lower in config.VIDEO_EXTENSIONS:
-        return config.MEDIA_CATEGORIES["VIDEO"]
-    if file_ext_lower in config.ARCHIVE_EXTENSIONS:
-        return config.MEDIA_CATEGORIES["ARCHIVE"]
-    return config.MEDIA_CATEGORIES["DOCUMENT"]
-
-
-def media_generate_path(access_level: str, category: str, user_id: int) -> str:
-    now = datetime.now()
-    date_path = now.strftime("%Y/%m/%d")
-    tier_folder = config.MEDIA_TIERS.get(access_level.upper(), "PUBLIC")
-    category_folder = category.upper()
-
-    if access_level.upper() == "PRIVATE":
-        return os.path.join(tier_folder, "USERS", str(user_id), category_folder, date_path)
-    return os.path.join(tier_folder, category_folder, date_path)
-
-
-def sanitize_sub_path(tier_folder: str, sub_path: str) -> str:
-    """sub_path의 ../ 경로 이탈을 차단하고 tier_folder 기준 안전한 상대 경로를 반환합니다."""
-    raw = (sub_path or "").replace("\\", "/").strip("/")
-    if not raw:
-        return tier_folder
-    norm = posixpath.normpath(raw)
-    if norm in (".", "..") or norm.startswith("../"):
-        raise HTTPException(status_code=400, detail="유효하지 않은 저장 경로입니다 (Path traversal blocked).")
-    candidate_rel = os.path.join(tier_folder, norm).replace("\\", "/")
-    real_tier_root = os.path.realpath(os.path.join(config.MEDIA_ROOT, tier_folder))
-    real_target = os.path.realpath(os.path.join(config.MEDIA_ROOT, candidate_rel))
-    if not (real_target == real_tier_root or real_target.startswith(real_tier_root + os.sep)):
-        raise HTTPException(status_code=400, detail="유효하지 않은 저장 경로입니다 (Path traversal blocked).")
-    return candidate_rel
-
-
-def sanitize_original_filename(original_name: str) -> str:
-    """업로드 원본 파일명에서 경로 구분자(/, \\) 및 상위 이동(..)을 제거합니다."""
-    base = os.path.basename((original_name or "unnamed").replace("\\", "/")).strip()
-    if not base or base in (".", ".."):
-        return "unnamed"
-    return base
-
-
-def get_unique_filename(directory: str, filename: str) -> str:
-    name, ext = os.path.splitext(filename)
-    counter = 1
-    new_filename = filename
-    while os.path.exists(os.path.join(directory, new_filename)):
-        new_filename = f"{name}_{counter}{ext}"
-        counter += 1
-    return new_filename
+from domain.media.media_path_utils import (
+    TEXT_UTF8_NORMALIZE_EXTENSIONS,
+    classify_media_category,
+    get_unique_filename,
+    media_generate_path,
+    media_get_access_level,
+    normalize_text_bytes_to_utf8,
+    safe_makedirs,
+    sanitize_original_filename,
+    sanitize_sub_path,
+)
+from domain.media.media_document_sync import (
+    delete_document_media,
+    extract_media_asset_ids_from_html,
+    sync_document_media_on_save,
+)
 
 
 async def media_process_upload(
@@ -501,136 +417,4 @@ def media_publish_assets(
 _SERVE_ID_RE = None
 
 
-def extract_media_asset_ids_from_html(content: Optional[str]) -> set[int]:
-    """본문 HTML(이미지·슬라이더 data-images·PDF/동영상 링크 포함)에서 /media/serve/{id} 자산 ID를 추출합니다."""
-    global _SERVE_ID_RE
-    if not content:
-        return set()
-    if _SERVE_ID_RE is None:
-        import re
 
-        _SERVE_ID_RE = re.compile(r"/media/serve/(\d+)")
-    return {int(m) for m in _SERVE_ID_RE.findall(content)}
-
-
-def sync_document_media_on_save(
-    db: Session,
-    app_id: str,
-    primary_target_id: str,
-    new_content: Optional[str],
-    old_content: Optional[str] = None,
-    extra_target_ids: Optional[List[str]] = None,
-) -> int:
-    """
-    [문서 생성·수정 저장 시 미디어 생명주기 동기화]
-    1. 본문에 남아 있는 해당 앱 소속 PROTECTED/PUBLIC 자산의 target_id를 문서 식별자로 바인딩합니다.
-    2. 수정 저장(old_content 전달) 시 이전 본문에서 제거되었거나 해당 문서에 묶여 있으나
-       새 본문에서 빠진 PROTECTED/PUBLIC 자산 레코드 및 파일을 즉시 격리(delete_asset)합니다.
-    ※ PRIVATE(개인 보관함) 및 SYSTEM 자산은 절대 건드리지 않습니다.
-    """
-    new_ids = extract_media_asset_ids_from_html(new_content)
-    doc_tiers = (config.MEDIA_TIERS["PROTECTED"], config.MEDIA_TIERS["PUBLIC"])
-
-    # 1) 현재 본문에서 참조 중인 해당 앱 배포 자산의 target_id를 문서 식별자로 정규화
-    if new_ids and primary_target_id:
-        db.query(MediaAsset).filter(
-            MediaAsset.id.in_(new_ids),
-            MediaAsset.app_id == app_id,
-            MediaAsset.access_level.in_(doc_tiers),
-            MediaAsset.is_deleted == False,
-        ).update({"target_id": str(primary_target_id)}, synchronize_session=False)
-
-    if old_content is None:
-        return 0
-
-    # 2) 수정 저장 Diff: 본문에서 빠진 해당 문서 소속 배포 자산 즉시 정리
-    target_id_set = {str(primary_target_id)} if primary_target_id else set()
-    for tid in extra_target_ids or []:
-        if tid:
-            target_id_set.add(str(tid))
-
-    old_ids = extract_media_asset_ids_from_html(old_content)
-    removed_ids = old_ids - new_ids
-
-    candidates: Dict[int, MediaAsset] = {}
-    if target_id_set:
-        for asset in (
-            db.query(MediaAsset)
-            .filter(
-                MediaAsset.app_id == app_id,
-                MediaAsset.target_id.in_(target_id_set),
-                MediaAsset.access_level.in_(doc_tiers),
-                MediaAsset.is_deleted == False,
-            )
-            .all()
-        ):
-            if asset.id not in new_ids:
-                candidates[asset.id] = asset
-
-    if removed_ids:
-        for asset in (
-            db.query(MediaAsset)
-            .filter(
-                MediaAsset.id.in_(removed_ids),
-                MediaAsset.app_id == app_id,
-                MediaAsset.access_level.in_(doc_tiers),
-                MediaAsset.is_deleted == False,
-            )
-            .all()
-        ):
-            candidates[asset.id] = asset
-
-    cleaned = 0
-    for asset_id in candidates:
-        if delete_asset(db, asset_id):
-            cleaned += 1
-    return cleaned
-
-
-def delete_document_media(
-    db: Session,
-    app_id: str,
-    target_ids: List[str],
-    content: Optional[str] = None,
-) -> int:
-    """
-    [문서 삭제 시 소속 미디어 레코드·파일 일괄 정리]
-    - 해당 문서(target_ids)에 소속되었거나 본문에 참조된 동일 app_id의 PROTECTED/PUBLIC 자산을 일괄 격리합니다.
-    - PRIVATE(개인 보관함) 및 SYSTEM 자산은 보존합니다.
-    """
-    doc_tiers = (config.MEDIA_TIERS["PROTECTED"], config.MEDIA_TIERS["PUBLIC"])
-    clean_targets = {str(t) for t in target_ids if t}
-    content_ids = extract_media_asset_ids_from_html(content)
-
-    candidates: Dict[int, MediaAsset] = {}
-    if clean_targets:
-        for asset in (
-            db.query(MediaAsset)
-            .filter(
-                MediaAsset.app_id == app_id,
-                MediaAsset.target_id.in_(clean_targets),
-                MediaAsset.access_level.in_(doc_tiers),
-                MediaAsset.is_deleted == False,
-            )
-            .all()
-        ):
-            candidates[asset.id] = asset
-
-    if content_ids:
-        for asset in (
-            db.query(MediaAsset)
-            .filter(
-                MediaAsset.id.in_(content_ids),
-                MediaAsset.app_id == app_id,
-                MediaAsset.access_level.in_(doc_tiers),
-                MediaAsset.is_deleted == False,
-            )
-            .all()
-        ):
-            candidates[asset.id] = asset
-
-    cleaned = 0
-    for asset_id in candidates:
-        if delete_asset(db, asset_id):
-            cleaned += 1
-    return cleaned
